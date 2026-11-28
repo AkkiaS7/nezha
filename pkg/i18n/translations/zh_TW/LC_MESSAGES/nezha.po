@@ -675,3 +675,12 @@ msgstr "壓縮方式必須是 none、online 或 restart"
 #: cmd/dashboard/controller/database.go:79
 msgid "the dashboard cannot restart itself, so it cannot compact the database while restarting"
 msgstr "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"
+
+#: cmd/dashboard/controller/login_origin.go:39
+msgid ""
+"Login was refused because the request Origin does not match the Host "
+"received by the dashboard. If you use a reverse proxy, make sure it forwards "
+"the original Host header, including the port."
+msgstr ""
+"登入被拒絕：請求的 Origin 與面板收到的 Host 不一致。如果使用了反向代理，請確"
+"認它原樣轉發了瀏覽器的 Host 請求標頭（包括連接埠）。"
