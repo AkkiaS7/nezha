@@ -73,6 +73,31 @@ func TestMigrateServiceHistoryReplacesFourColumnIndex(t *testing.T) {
 	require.Equal(t, int64(1), n)
 }
 
+// blockServiceHistoryIndex makes creating the named index fail: SQLite
+// indexes share their namespace with tables.
+func blockServiceHistoryIndex(t *testing.T, name string) func() {
+	t.Helper()
+	require.NoError(t, DB.Exec("CREATE TABLE "+name+" (x INTEGER)").Error)
+	return func() { require.NoError(t, DB.Exec("DROP TABLE "+name).Error) }
+}
+
+// If building a new index fails, the drop of the old one is rolled back with
+// it, so the queries keep an index; the next start finishes the migration.
+func TestMigrateServiceHistoryKeepsOldIndexWhenBuildFails(t *testing.T) {
+	newServiceHistoryIndexTestDB(t)
+	require.NoError(t, DB.AutoMigrate(&fourColumnIndexServiceHistory{}))
+	unblock := blockServiceHistoryIndex(t, serverCreatedAtIndex)
+
+	require.Error(t, migrateServiceHistory())
+	m := DB.Migrator()
+	require.True(t, m.HasIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex))
+	require.False(t, m.HasIndex(&model.ServiceHistory{}, serviceCreatedAtIndex))
+
+	unblock()
+	require.NoError(t, migrateServiceHistory())
+	requireServiceHistoryIndexes(t, false)
+}
+
 func TestMigrateServiceHistoryFreshInstall(t *testing.T) {
 	newServiceHistoryIndexTestDB(t)
 	require.NoError(t, migrateServiceHistory())

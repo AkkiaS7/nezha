@@ -44,6 +44,43 @@ func TestMigrateServiceHistoryFromCompositeOnlySchema(t *testing.T) {
 	require.Equal(t, int64(1), n)
 }
 
+// From that schema the four-column index is the only one the cleanup can
+// search by time, so a failed upgrade must keep it.
+func TestMigrateServiceHistoryFromCompositeOnlySchemaKeepsIndexWhenBuildFails(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	require.NoError(t, DB.Migrator().DropTable(&model.ServiceHistory{}))
+	require.NoError(t, DB.AutoMigrate(&compositeOnlyServiceHistory{}))
+	unblock := blockServiceHistoryIndex(t, serverCreatedAtIndex)
+
+	require.Error(t, migrateServiceHistory())
+	require.True(t, DB.Migrator().HasIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex))
+	steps := historyCleanupSteps(time.Now(), 7)
+	for _, step := range steps[:2] {
+		requireSearchesIndex(t, "SELECT id FROM service_histories WHERE "+step.cond+" LIMIT 5000", step.args, model.LegacyServiceHistoryCompositeIndex)
+	}
+
+	unblock()
+	require.NoError(t, migrateServiceHistory())
+	requireServiceHistoryIndexes(t, false)
+}
+
+func requireSearchesIndex(t *testing.T, q string, args []any, index string) {
+	t.Helper()
+	rows, err := DB.Raw("EXPLAIN QUERY PLAN "+q, args...).Rows()
+	require.NoError(t, err)
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
+		plan = append(plan, detail)
+	}
+	require.NoError(t, rows.Close())
+	joined := strings.Join(plan, " | ")
+	require.Contains(t, joined, "SEARCH service_histories USING", q)
+	require.Contains(t, joined, "INDEX "+index+" (", q)
+}
+
 // The time-bounded cleanup steps search an index instead of scanning the
 // table.
 func TestServiceHistoryCleanupStepsUseIndexes(t *testing.T) {
@@ -51,19 +88,6 @@ func TestServiceHistoryCleanupStepsUseIndexes(t *testing.T) {
 	require.NoError(t, migrateServiceHistory())
 	steps := historyCleanupSteps(time.Now(), 7)
 	for i, index := range []string{createdAtIndex, serverCreatedAtIndex} {
-		q := "SELECT id FROM service_histories WHERE " + steps[i].cond + " LIMIT 5000"
-		rows, err := DB.Raw("EXPLAIN QUERY PLAN "+q, steps[i].args...).Rows()
-		require.NoError(t, err)
-		var plan []string
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			require.NoError(t, rows.Scan(&id, &parent, &unused, &detail))
-			plan = append(plan, detail)
-		}
-		require.NoError(t, rows.Close())
-		joined := strings.Join(plan, " | ")
-		require.Contains(t, joined, "SEARCH service_histories USING", q)
-		require.Contains(t, joined, "INDEX "+index+" (", q)
+		requireSearchesIndex(t, "SELECT id FROM service_histories WHERE "+steps[i].cond+" LIMIT 5000", steps[i].args, index)
 	}
 }
