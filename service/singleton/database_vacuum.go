@@ -142,7 +142,11 @@ func requestVacuumOnRestart(job model.HistoryCleanupJob, dbPath string, sizeBefo
 		return err
 	}
 	setHistoryJob(job)
-	log.Printf("NEZHA>> service history cleanup: deleted %d rows older than %d days, restarting to compact the database", job.DeletedRows, job.RetentionDays)
+	if job.CompactOnly {
+		log.Println("NEZHA>> database compaction: restarting to compact the database")
+	} else {
+		log.Printf("NEZHA>> service history cleanup: deleted %d rows older than %d days, restarting to compact the database", job.DeletedRows, job.RetentionDays)
+	}
 	time.Sleep(restartAnnounceDelay)
 	RequestRestart()
 	return nil
@@ -216,7 +220,10 @@ func runVacuumOnStart(running string) vacuumMarker {
 		started := time.Now()
 		if err := execVacuum(ctx); err != nil {
 			m.Job.State = model.HistoryCleanupFailed
-			m.Job.Error = fmt.Sprintf("deleted %d rows, but VACUUM failed: %v", m.Job.DeletedRows, err)
+			m.Job.Error = fmt.Sprintf("VACUUM failed: %v", err)
+			if m.Job.DeletedRows > 0 {
+				m.Job.Error = fmt.Sprintf("deleted %d rows, but VACUUM failed: %v", m.Job.DeletedRows, err)
+			}
 		} else {
 			m.Job.State = model.HistoryCleanupSucceeded
 			log.Printf("NEZHA>> Database compacted in %s", time.Since(started).Round(time.Millisecond))

@@ -72,9 +72,12 @@ type DatabaseUsage struct {
 	// is expected to lock it too long for the periodic maintenance to run it
 	// online. A compaction while restarting (once) fixes both. Omitted when
 	// false; computed from the current state on every request.
-	VacuumRecommended bool   `json:"vacuum_recommended,omitempty"`
-	HistoryRows       int64  `json:"history_rows"`
-	HistoryOldestAt   string `json:"history_oldest_at"`
+	VacuumRecommended bool `json:"vacuum_recommended,omitempty"`
+	// CompactAvailable is always true: it tells clients that this dashboard
+	// has POST /database/compact. Dashboards without it omit the field.
+	CompactAvailable bool   `json:"compact_available,omitempty"`
+	HistoryRows      int64  `json:"history_rows"`
+	HistoryOldestAt  string `json:"history_oldest_at"`
 	// Estimate is present when retention_days was given and history is available.
 	Estimate *HistoryCleanupEstimate `json:"estimate,omitempty"`
 	Job      HistoryCleanupJob       `json:"job"`
@@ -104,8 +107,11 @@ type HistoryCleanupEstimate struct {
 // HistoryCleanupJob is the state of the last (or running) cleanup since the
 // dashboard started.
 type HistoryCleanupJob struct {
-	State         string `json:"state"`
-	RetentionDays int    `json:"retention_days"`
+	State string `json:"state"`
+	// CompactOnly marks a compaction started by POST /database/compact,
+	// which deletes nothing. Omitted for a history cleanup.
+	CompactOnly   bool `json:"compact_only,omitempty"`
+	RetentionDays int  `json:"retention_days"`
 	// Vacuum is VacuumMode != "none", kept for older clients.
 	Vacuum        bool   `json:"vacuum"`
 	VacuumMode    string `json:"vacuum_mode"`
@@ -123,6 +129,12 @@ type HistoryCleanupRequest struct {
 	// online (true) or none (false), as older clients send.
 	VacuumMode string `json:"vacuum_mode,omitempty"`
 	Vacuum     bool   `json:"vacuum,omitempty"`
+}
+
+// DatabaseCompactRequest starts a compaction alone. VacuumMode is online or
+// restart; nothing is deleted.
+type DatabaseCompactRequest struct {
+	VacuumMode string `json:"vacuum_mode"`
 }
 
 // VacuumModeOrDefault returns the requested mode, or the one the older
