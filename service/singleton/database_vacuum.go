@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"time"
 
@@ -17,10 +16,12 @@ import (
 // request (WAF, session checks, handlers) meets the lock, waits busy_timeout
 // (5 s) and then fails. A long VACUUM is therefore better run while the
 // dashboard restarts, before it opens HTTP and gRPC.
+// vacuumSecondsPerGiB is the upper end of the measured cold-cache VACUUM
+// rate (11-15 s per GiB left in the database). Tests raise it to make a
+// small database look long to compact.
+var vacuumSecondsPerGiB = 15.0
+
 const (
-	// vacuumSecondsPerGiB is the upper end of the measured cold-cache VACUUM
-	// rate (11-15 s per GiB left in the database).
-	vacuumSecondsPerGiB = 15
 	// vacuumRestartThresholdSeconds: an online VACUUM expected to take longer
 	// is not recommended. busy_timeout is 5 s; this keeps a 40% margin.
 	vacuumRestartThresholdSeconds = 3
@@ -40,9 +41,9 @@ const (
 
 // Replaced by tests.
 var (
-	execVacuum = func(ctx context.Context) error {
-		return DB.WithContext(ctx).Exec("VACUUM").Error
-	}
+	// execVacuum compacts the database and turns it to incremental
+	// auto_vacuum mode, so later maintenance needs no full VACUUM.
+	execVacuum = vacuumToIncremental
 	// restartSupervised reports whether a supervisor will start the
 	// dashboard again after it exits: systemd sets INVOCATION_ID for its
 	// services, and container runtimes leave these files.
@@ -78,8 +79,7 @@ func vacuumMarkerPath(dbPath, suffix string) string {
 
 // recommendVacuum fills the expected durations and the recommended mode of e.
 func recommendVacuum(e *model.HistoryCleanupEstimate, restartAvailable bool) {
-	seconds := int(math.Ceil(float64(e.SizeAfter) / (1 << 30) * vacuumSecondsPerGiB))
-	e.OnlineVacuumSeconds = max(seconds, 1)
+	e.OnlineVacuumSeconds = onlineVacuumSeconds(e.SizeAfter)
 	e.RestartDowntimeSeconds = e.OnlineVacuumSeconds + restartStartupAllowanceSeconds
 	switch {
 	case e.OnlineVacuumSeconds <= vacuumRestartThresholdSeconds:
