@@ -42,7 +42,7 @@ func InitTSDB() error {
 	if !config.Enabled() {
 		log.Println("NEZHA>> TSDB is disabled (tsdb.data_path not configured)")
 		if DB != nil {
-			return DB.AutoMigrate(model.ServiceHistory{})
+			return migrateServiceHistory()
 		}
 		return nil
 	}
@@ -53,7 +53,7 @@ func InitTSDB() error {
 		if errors.Is(err, tsdb.ErrDiskFull) {
 			log.Printf("NEZHA>> Warning: TSDB is unavailable because its disk is full; dashboard and alerts will continue without TSDB writes: %v", err)
 			if DB != nil {
-				if migrateErr := DB.AutoMigrate(model.ServiceHistory{}); migrateErr != nil {
+				if migrateErr := migrateServiceHistory(); migrateErr != nil {
 					log.Printf("NEZHA>> Warning: failed to prepare SQLite service history fallback: %v", migrateErr)
 				}
 			}
@@ -73,6 +73,21 @@ func InitTSDB() error {
 	}
 
 	return nil
+}
+
+// migrateServiceHistory prepares the SQLite service history table used when
+// TSDB is off. It drops the four-column index of earlier releases before
+// AutoMigrate builds the (service_id, created_at) and (server_id, created_at)
+// indexes, so the new indexes can reuse the freed pages instead of growing
+// the file. A failed drop only costs space, so it is logged.
+func migrateServiceHistory() error {
+	m := DB.Migrator()
+	if m.HasTable(&model.ServiceHistory{}) && m.HasIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex) {
+		if err := m.DropIndex(&model.ServiceHistory{}, model.LegacyServiceHistoryCompositeIndex); err != nil {
+			log.Printf("NEZHA>> Warning: failed to drop index %s: %v", model.LegacyServiceHistoryCompositeIndex, err)
+		}
+	}
+	return DB.AutoMigrate(model.ServiceHistory{})
 }
 
 func TSDBEnabled() bool {
