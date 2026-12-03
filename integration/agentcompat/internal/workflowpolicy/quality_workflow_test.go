@@ -46,7 +46,7 @@ func TestPolicy_NezhaQualityWorkflow(t *testing.T) {
 	require.Equal(t, []string{"ubuntu-latest", "windows-latest", "macos-latest"}, ordinaryJob.Strategy.Matrix.OS)
 	require.NotNil(t, ordinaryJob.Strategy.FailFast)
 	require.False(t, *ordinaryJob.Strategy.FailFast)
-	require.Equal(t, "${{ matrix.os }}", ordinaryJob.RunsOn)
+	require.Equal(t, "${{ matrix.os == 'macos-latest' && 'macos-15' || matrix.os }}", ordinaryJob.RunsOn)
 	require.Equal(t, 30, ordinaryJob.TimeoutMinutes)
 	requireCheckoutAndSetupGo(t, ordinaryJob.Steps)
 	require.Equal(t, strings.Join([]string{

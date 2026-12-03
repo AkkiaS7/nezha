@@ -37,6 +37,11 @@ func (c *checker) checkRunner(jobPath string, job *yaml.Node) {
 		}
 		return
 	}
+	// The fork pins its macOS image while retaining the matrix value used by
+	// the required check name. Validate the fallback axis as usual.
+	if c.repository == RepositoryNezha && jobPath == "$.jobs.tests" && runnerValue == "${{ matrix.os == 'macos-latest' && 'macos-15' || matrix.os }}" {
+		runnerValue = "${{ matrix.os }}"
+	}
 	matrixMatch := matrixRunnerPattern.FindStringSubmatch(runnerValue)
 	if len(matrixMatch) != 2 {
 		c.reject(RuleSelfHostedRunner, at(jobPath+".runs-on", runner), "runs-on must be a literal GitHub-hosted runner or static matrix axis")
