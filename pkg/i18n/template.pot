@@ -359,3 +359,7 @@ msgstr ""
 #: cmd/dashboard/controller/database.go:79
 msgid "the dashboard cannot restart itself, so it cannot compact the database while restarting"
 msgstr ""
+
+#: cmd/dashboard/controller/database.go:102
+msgid "vacuum mode must be online or restart"
+msgstr ""

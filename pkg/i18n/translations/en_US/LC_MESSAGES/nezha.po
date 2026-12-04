@@ -315,3 +315,7 @@ msgstr "Down"
 #: service/singleton/user.go:60
 msgid "user id not specified"
 msgstr "user id not specified"
+
+#: cmd/dashboard/controller/database.go:102
+msgid "vacuum mode must be online or restart"
+msgstr "vacuum mode must be online or restart"

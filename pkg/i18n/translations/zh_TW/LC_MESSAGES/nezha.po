@@ -362,3 +362,7 @@ msgstr "壓縮方式必須是 none、online 或 restart"
 #: cmd/dashboard/controller/database.go:79
 msgid "the dashboard cannot restart itself, so it cannot compact the database while restarting"
 msgstr "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"
+
+#: cmd/dashboard/controller/database.go:102
+msgid "vacuum mode must be online or restart"
+msgstr "壓縮方式必須是 online 或 restart"
