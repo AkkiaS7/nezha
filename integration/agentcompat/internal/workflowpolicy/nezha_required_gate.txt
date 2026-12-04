@@ -1,10 +1,57 @@
 test "${{ needs.linux-race-quality.result }}" = success
 test "${{ needs.agentcompat-stress.result }}" = success
 
+# Keep the API response out of Actions logs. Emit only the endpoint label,
+# HTTP status and a known rate-limit classification.
+fetch_capacity_evidence() (
+  endpoint=$1
+  url=$2
+  response=$(mktemp)
+  trap 'rm -f "$response"' EXIT
+
+  for attempt in 1 2; do
+    metadata=$(curl --disable --silent --show-error --max-time 15 \
+      --output "$response" \
+      --write-out '%{http_code}|%header{x-ratelimit-remaining}|%header{x-ratelimit-reset}|%header{retry-after}' \
+      "$url") || { echo "::error::$endpoint: GitHub API transport failure" >&2; return 1; }
+    IFS='|' read -r status remaining reset retry_after <<< "$metadata"
+    if [[ "$status" == 200 ]]; then
+      cat "$response"
+      return
+    fi
+
+    reason="unexpected response"
+    delay=0
+    if [[ "$status" == 403 || "$status" == 429 ]]; then
+      if [[ "$remaining" == 0 ]]; then
+        reason="primary rate limit"
+        if [[ "$reset" =~ ^[0-9]{1,10}$ ]]; then
+          delay=$((10#$reset - $(date +%s) + 1))
+        fi
+      elif [[ "$status" == 429 || "$retry_after" =~ ^[0-9]{1,9}$ ]] ||
+        jq -e '(.message // "") | test("secondary rate limit|abuse detection"; "i")' "$response" >/dev/null 2>&1; then
+        reason="secondary rate limit"
+        delay=60
+        if [[ "$retry_after" =~ ^[0-9]{1,9}$ ]]; then
+          delay=$((10#$retry_after))
+        fi
+      elif jq -e '(.message // "") | test("resource not accessible|requires authentication"; "i")' "$response" >/dev/null 2>&1; then
+        reason="authentication or permission required"
+      fi
+    fi
+    if [[ "$attempt" == 2 || "$delay" -lt 1 || "$delay" -gt 60 ]]; then
+      echo "::error::$endpoint: GitHub API HTTP $status ($reason)" >&2
+      return 1
+    fi
+    echo "::warning::$endpoint: GitHub API HTTP $status ($reason), retrying after ${delay}s" >&2
+    sleep "$delay"
+  done
+)
+
 case "${{ needs.tests.result }}" in
   success) ;;
   abandoned|failure|cancelled)
-    jobs=$(curl --fail --silent --show-error --retry 2 --max-time 15 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
+    jobs=$(fetch_capacity_evidence "workflow attempt jobs" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
     mac_job_id=$(jq -er '
       def ordinary($os): [.jobs[] | select(.name == ("Ordinary tests and build (" + $os + ")"))];
       def passed($os): ordinary($os) | length == 1 and .[0].conclusion == "success";
@@ -16,7 +63,7 @@ case "${{ needs.tests.result }}" in
           and .labels == ["macos-latest"] and .runner_id == 0 and .steps == [])
       | .id | numbers
     ' <<< "$jobs")
-    curl --fail --silent --show-error --retry 2 --max-time 15 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs/$mac_job_id/annotations" | jq -e '
+    fetch_capacity_evidence "macOS check annotations" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs/$mac_job_id/annotations" | jq -e '
       any(.[]; .annotation_level == "failure" and .message == "The job was not acquired by Runner of type hosted even after multiple attempts")
       and any(.[]; .annotation_level == "notice" and .message == "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.")
     ' > /dev/null
