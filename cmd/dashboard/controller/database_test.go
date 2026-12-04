@@ -2,6 +2,7 @@ package controller
 
 import (
 	"io/fs"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/pkg/backup"
 	"github.com/nezhahq/nezha/pkg/i18n"
 	"github.com/nezhahq/nezha/service/singleton"
@@ -112,4 +114,44 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 			require.NotEqual(t, enCompactMsg, got, "locale %s must translate compact invalid mode", lang)
 		}
 	}
+}
+
+// Database maintenance deletes history and can restart the dashboard, so its
+// routes refuse API tokens even when they carry nezha:* or nezha:admin:*,
+// refuse members, and need the CSRF pair for writes, like the backup routes.
+func TestDatabaseRoutesAccessControl(t *testing.T) {
+	env := newBackupTestEnv(t)
+	// A second token of the administrator, scoped to nezha:admin:* only
+	// (env.pat carries nezha:*).
+	adminPAT := "nzp_" + strings.Repeat("b", 32) + "_1"
+	tok := model.APIToken{UserID: 1, Name: "admin", TokenHash: model.HashAPIToken(adminPAT)}
+	tok.SetScopes([]string{model.ScopeAdminAll})
+	require.NoError(t, singleton.DB.Create(&tok).Error)
+	routes := []struct{ method, path string }{
+		{"GET", "/api/v1/database/usage"},
+		{"POST", "/api/v1/database/history-cleanup"},
+		{"POST", "/api/v1/database/compact"},
+	}
+	for _, r := range routes {
+		for _, pat := range []string{env.pat, adminPAT} {
+			rec := env.as(backupCaller{pat: pat}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
+			require.Equal(t, http.StatusForbidden, rec.Code, "PAT %s %s: %s", r.method, r.path, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "ApiErrorForbidden")
+		}
+
+		rec := env.as(backupCaller{cookie: env.member, csrf: env.csrf}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
+		resp := decodeResponse[any](t, rec)
+		require.False(t, resp.Success, "member %s %s", r.method, r.path)
+		require.Contains(t, resp.Error, "permission denied", "member %s %s", r.method, r.path)
+
+		if r.method != "GET" {
+			rec = env.as(backupCaller{cookie: env.admin}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
+			require.Equal(t, http.StatusForbidden, rec.Code, "no CSRF %s %s", r.method, r.path)
+			require.Contains(t, rec.Body.String(), "CSRF")
+		}
+	}
+
+	// The administrator's web session still reads the usage.
+	rec := env.as(env.adminCaller(), "GET", "/api/v1/database/usage", nil)
+	require.True(t, decodeResponse[any](t, rec).Success, rec.Body.String())
 }
