@@ -14,7 +14,7 @@ import (
 // @Summary Get database usage
 // @Security BearerAuth
 // @Schemes
-// @Description Size of the SQLite database, service history statistics and the state of the history cleanup. With retention_days, also estimates the rows a cleanup would delete and the space it would free.
+// @Description Size of the SQLite database, service history statistics and the state of the history cleanup. vacuum_recommended (omitted when false) says the maintenance skips a compaction that would lock the database too long; compacting once while restarting turns the database incremental and clears it. With retention_days, also estimates the rows a cleanup would delete and the space it would free.
 // @Tags admin required
 // @param retention_days query int false "Retention in days to estimate (1-3650)"
 // @Produce json
@@ -59,6 +59,29 @@ func startHistoryCleanup(c *gin.Context) (*model.HistoryCleanupJob, error) {
 	return &job, nil
 }
 
+// Compact the database
+// @Summary Compact the database
+// @Security BearerAuth
+// @Schemes
+// @Description Available when GET /database/usage returns compact_available. Compacts the SQLite database without deleting anything, as vacuum_mode says: online (VACUUM now; the dashboard does not answer meanwhile) or restart (the dashboard restarts and compacts before it serves; needs restart_available). The database is turned to incremental auto_vacuum mode, which clears vacuum_recommended. The job has compact_only set; poll GET /database/usage for its state. Only one cleanup, compaction, maintenance or restore runs at a time.
+// @Tags admin required
+// @Accept json
+// @param request body model.DatabaseCompactRequest true "Compaction request"
+// @Produce json
+// @Success 200 {object} model.CommonResponse[model.HistoryCleanupJob]
+// @Router /database/compact [post]
+func startDatabaseCompaction(c *gin.Context) (*model.HistoryCleanupJob, error) {
+	var req model.DatabaseCompactRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		return nil, err
+	}
+	job, err := singleton.StartDatabaseCompaction(req.VacuumMode)
+	if err != nil {
+		return nil, localizeDatabaseError(err)
+	}
+	return &job, nil
+}
+
 // localizeDatabaseError returns the user-facing errors of the database
 // maintenance endpoints through the gettext catalogue. Clients decide what to
 // do from the response data (history_available, job.state), never from these
@@ -75,6 +98,8 @@ func localizeDatabaseError(err error) error {
 		return l.ErrorT("service history is not stored in the SQLite database")
 	case errors.Is(err, singleton.ErrInvalidVacuumMode):
 		return l.ErrorT("vacuum mode must be none, online or restart")
+	case errors.Is(err, singleton.ErrInvalidCompactMode):
+		return l.ErrorT("vacuum mode must be online or restart")
 	case errors.Is(err, singleton.ErrRestartUnavailable):
 		return l.ErrorT("the dashboard cannot restart itself, so it cannot compact the database while restarting")
 	case errors.Is(err, singleton.ErrDatabaseBusy):

@@ -1,6 +1,7 @@
 package singleton
 
 import (
+	"context"
 	_ "embed"
 	"iter"
 	"log"
@@ -94,6 +95,9 @@ func InitDBFromPath(path string) error {
 	}
 	if Conf.Debug {
 		DB = DB.Debug()
+	}
+	if err := enableIncrementalVacuumOnNewDB(context.Background()); err != nil {
+		log.Printf("NEZHA>> SQLite: could not enable incremental auto_vacuum on the new database: %v", err)
 	}
 	// Tokens issued before api_tokens.user_version existed inherit the owner's
 	// current version, so an upgrade keeps them valid until the next credential change.
@@ -295,7 +299,7 @@ func CleanMonitorHistory() {
 	}
 }
 
-// PerformMaintenance 执行系统维护（SQLite VACUUM 和 TSDB 维护）
+// PerformMaintenance 执行系统维护（SQLite 按需回收空闲页和 TSDB 维护）
 // It returns ErrDatabaseBusy without doing anything while a service history
 // cleanup or another maintenance is running.
 func PerformMaintenance() error {
@@ -306,14 +310,10 @@ func PerformMaintenance() error {
 	defer dbMaintenanceMu.Unlock()
 	log.Println("NEZHA>> Starting system maintenance...")
 
-	// 1. SQLite 维护
+	// 1. SQLite 维护：按空闲页决定跳过、增量 vacuum 或短时 VACUUM，
+	// 不再无条件执行会长时间锁库的整库 VACUUM（见 maintainSQLite）。
 	if DB != nil {
-		log.Println("NEZHA>> SQLite: Starting VACUUM...")
-		if err := DB.Exec("VACUUM").Error; err != nil {
-			log.Printf("NEZHA>> SQLite: VACUUM failed: %v", err)
-		} else {
-			log.Println("NEZHA>> SQLite: VACUUM completed")
-		}
+		maintainSQLite(context.Background())
 	}
 
 	// 2. TSDB 维护
