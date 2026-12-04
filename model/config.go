@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -106,6 +107,10 @@ type Config struct {
 	JWTSecretKeyLastRotatedVersion string `koanf:"jwt_secret_key_last_rotated_version" json:"jwt_secret_key_last_rotated_version,omitempty"`
 	ListenPort                     uint16 `koanf:"listen_port" json:"listen_port,omitempty"`
 	ListenHost                     string `koanf:"listen_host" json:"listen_host,omitempty"`
+	// ServiceHistoryRetentionDays configures daily automatic deletion of old
+	// SQLite service_histories rows. 0 disables it (the default); enabled
+	// values are in [AutoHistoryRetentionMinDays, HistoryCleanupMaxRetentionDays].
+	ServiceHistoryRetentionDays int `koanf:"service_history_retention_days" json:"service_history_retention_days,omitempty"`
 
 	jwtSecretFromEnv  bool `koanf:"-" json:"-" yaml:"-"`
 	jwtSecretFromYAML bool `koanf:"-" json:"-" yaml:"-"`
@@ -118,6 +123,12 @@ type Config struct {
 	// jwtIPChangeAllowed mirrors AllowJWTIPChange for concurrent authentication
 	// and setting updates. Keep atomic fields outside ConfigDashboard.
 	jwtIPChangeAllowed atomic.Bool `koanf:"-" json:"-" yaml:"-"`
+
+	// serviceHistoryRetentionDays mirrors ServiceHistoryRetentionDays for
+	// concurrent reads from GET /database/usage and the running automatic
+	// cleanup goroutine. Keep atomic fields and mutexes outside ConfigDashboard.
+	serviceHistoryRetentionDays atomic.Int64 `koanf:"-" json:"-" yaml:"-"`
+	saveMu                      sync.Mutex   `koanf:"-" json:"-" yaml:"-"`
 
 	// oauth2 配置
 	Oauth2 map[string]*Oauth2Config `koanf:"oauth2" json:"oauth2,omitempty"`
@@ -254,10 +265,17 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 		c.OnlineStatsDays = DefaultOnlineStatsDays
 	}
 
-	// Both mirrors must be loaded before the first-start Save below, which
-	// persists them; otherwise it would record MCP as explicitly disabled.
+	if c.ServiceHistoryRetentionDays != 0 && !ValidAutoHistoryRetentionDays(c.ServiceHistoryRetentionDays) {
+		log.Printf("NEZHA>> service_history_retention_days %d out of range (0 or %d-%d), disabling automatic service history cleanup",
+			c.ServiceHistoryRetentionDays, AutoHistoryRetentionMinDays, HistoryCleanupMaxRetentionDays)
+		c.ServiceHistoryRetentionDays = 0
+	}
+
+	// Mirrors must be loaded before the first-start Save below, which
+	// persists them; otherwise it would overwrite loaded settings.
 	c.jwtIPChangeAllowed.Store(c.AllowJWTIPChange)
 	c.mcpEnabled.Store(c.EnableMCP)
+	c.serviceHistoryRetentionDays.Store(int64(c.ServiceHistoryRetentionDays))
 
 	if c.AgentSecretKey == "" {
 		c.AgentSecretKey, err = utils.GenerateRandomString(32)
@@ -293,6 +311,18 @@ func (c *Config) JWTIPChangeAllowed() bool {
 // the public field for persistence; authentication must use the accessor.
 func (c *Config) SetJWTIPChangeAllowed(v bool) {
 	c.jwtIPChangeAllowed.Store(v)
+}
+
+// AutoHistoryRetentionDays reports the configured automatic SQLite service
+// history retention in days (0 means disabled).
+func (c *Config) AutoHistoryRetentionDays() int {
+	return int(c.serviceHistoryRetentionDays.Load())
+}
+
+// SetAutoHistoryRetentionDays updates only the atomic mirror. save()
+// synchronizes the public field for persistence.
+func (c *Config) SetAutoHistoryRetentionDays(days int) {
+	c.serviceHistoryRetentionDays.Store(int64(days))
 }
 
 // Save 保存配置文件
@@ -375,8 +405,11 @@ func (c *Config) restrictFileMode() {
 }
 
 func (c *Config) save() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	c.EnableMCP = c.mcpEnabled.Load()
 	c.AllowJWTIPChange = c.jwtIPChangeAllowed.Load()
+	c.ServiceHistoryRetentionDays = int(c.serviceHistoryRetentionDays.Load())
 	data, err := yaml.Marshal(c)
 	if err != nil {
 		return err

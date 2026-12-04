@@ -422,6 +422,75 @@ func TestSavedEmptySettingsOverrideEnvironment(t *testing.T) {
 	})
 }
 
+func TestServiceHistoryRetentionDaysConfig(t *testing.T) {
+	t.Run("default disabled when absent", func(t *testing.T) {
+		file := newTempConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\n")
+		t.Cleanup(func() { os.Remove(file) })
+
+		c := &Config{}
+		if err := c.Read(file, nil); err != nil {
+			t.Fatalf("read config failed: %v", err)
+		}
+		if got := c.AutoHistoryRetentionDays(); got != 0 {
+			t.Fatalf("expected 0 when absent, got %d", got)
+		}
+	})
+
+	t.Run("valid value persists across save and reload", func(t *testing.T) {
+		file := newTempConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 30\n")
+		t.Cleanup(func() { os.Remove(file) })
+
+		c := &Config{}
+		if err := c.Read(file, nil); err != nil {
+			t.Fatalf("read config failed: %v", err)
+		}
+		if got := c.AutoHistoryRetentionDays(); got != 30 {
+			t.Fatalf("expected 30, got %d", got)
+		}
+
+		c.SetAutoHistoryRetentionDays(90)
+		if err := c.Save(); err != nil {
+			t.Fatalf("save config failed: %v", err)
+		}
+
+		reloaded := &Config{}
+		if err := reloaded.Read(file, nil); err != nil {
+			t.Fatalf("reload config failed: %v", err)
+		}
+		if got := reloaded.AutoHistoryRetentionDays(); got != 90 {
+			t.Fatalf("expected 90 after reload, got %d", got)
+		}
+
+		// Disabling omits the field on disk and reloads as 0.
+		reloaded.SetAutoHistoryRetentionDays(0)
+		if err := reloaded.Save(); err != nil {
+			t.Fatalf("save disabled config failed: %v", err)
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read saved file failed: %v", err)
+		}
+		if strings.Contains(string(raw), "service_history_retention_days") {
+			t.Fatalf("expected service_history_retention_days omitted when 0, got:\n%s", raw)
+		}
+	})
+
+	t.Run("out of range values treated as disabled", func(t *testing.T) {
+		for _, v := range []string{"-5", "1", "6", "3651"} {
+			file := newTempConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: "+v+"\n")
+			t.Cleanup(func() { os.Remove(file) })
+
+			c := &Config{}
+			if err := c.Read(file, nil); err != nil {
+				t.Fatalf("read config (%s) failed: %v", v, err)
+			}
+			if got := c.AutoHistoryRetentionDays(); got != 0 {
+				t.Fatalf("out-of-range value %s should disable cleanup (0), got %d", v, got)
+			}
+		}
+	})
+}
+
 func newTempConfig(t *testing.T, cfg string) string {
 	t.Helper()
 

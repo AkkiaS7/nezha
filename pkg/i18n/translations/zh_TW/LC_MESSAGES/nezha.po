@@ -693,3 +693,8 @@ msgstr ""
 #: cmd/dashboard/controller/database.go:102
 msgid "vacuum mode must be online or restart"
 msgstr "壓縮方式必須是 online 或 restart"
+
+#: cmd/dashboard/controller/database.go:121
+#, c-format
+msgid "auto cleanup retention days must be 0 or between %d and %d"
+msgstr "自動清理保留天數必須為 0 或介於 %d 到 %d 之間"
