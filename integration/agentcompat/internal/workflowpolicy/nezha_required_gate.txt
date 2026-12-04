@@ -10,7 +10,7 @@ fetch_capacity_evidence() (
   trap 'rm -f "$response"' EXIT
 
   for attempt in 1 2; do
-    metadata=$(curl --silent --show-error --retry 2 --retry-max-time 20 --max-time 15 \
+    metadata=$(curl --disable --silent --show-error --max-time 15 \
       --output "$response" \
       --write-out '%{http_code}|%header{x-ratelimit-remaining}|%header{x-ratelimit-reset}|%header{retry-after}' \
       "$url") || { echo "::error::$endpoint: GitHub API transport failure" >&2; return 1; }
@@ -28,7 +28,7 @@ fetch_capacity_evidence() (
         if [[ "$reset" =~ ^[0-9]{1,10}$ ]]; then
           delay=$((10#$reset - $(date +%s) + 1))
         fi
-      elif [[ "$retry_after" =~ ^[0-9]{1,9}$ ]] ||
+      elif [[ "$status" == 429 || "$retry_after" =~ ^[0-9]{1,9}$ ]] ||
         jq -e '(.message // "") | test("secondary rate limit|abuse detection"; "i")' "$response" >/dev/null 2>&1; then
         reason="secondary rate limit"
         delay=60
