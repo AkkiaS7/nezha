@@ -169,9 +169,36 @@ jobs:
     steps:
       - name: Require all blocking jobs to pass
         # selfhost CI trim: on push the race and stress jobs are skipped on purpose.
-        if: github.event_name != 'push'
+        if: ${{ !cancelled() && github.event_name != 'push' }}
         shell: bash
         run: |
-          test "${{ needs.tests.result }}" = success
           test "${{ needs.linux-race-quality.result }}" = success
           test "${{ needs.agentcompat-stress.result }}" = success
+
+          case "${{ needs.tests.result }}" in
+            success) ;;
+            abandoned|failure|cancelled)
+              jobs=$(curl --fail --silent --show-error --retry 2 --max-time 15 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
+              mac_job_id=$(jq -er '
+                def ordinary($os): [.jobs[] | select(.name == ("Ordinary tests and build (" + $os + ")"))];
+                def passed($os): ordinary($os) | length == 1 and .[0].conclusion == "success";
+                select(.total_count == (.jobs | length) and passed("ubuntu-latest") and passed("windows-latest"))
+                | ordinary("macos-latest")
+                | select(length == 1)
+                | .[0]
+                | select(.status == "completed" and .conclusion == "cancelled"
+                    and .labels == ["macos-latest"] and .runner_id == 0 and .steps == [])
+                | .id | numbers
+              ' <<< "$jobs")
+              curl --fail --silent --show-error --retry 2 --max-time 15 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/check-runs/$mac_job_id/annotations" | jq -e '
+                any(.[]; .annotation_level == "failure" and .message == "The job was not acquired by Runner of type hosted even after multiple attempts")
+                and any(.[]; .annotation_level == "notice" and .message == "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.")
+              ' > /dev/null
+              echo "::warning::macOS tests skipped because GitHub did not allocate a hosted arm64 runner."
+              ;;
+            *) exit 1 ;;
+          esac
+      - name: Reject a cancelled workflow
+        if: ${{ cancelled() }}
+        shell: bash
+        run: exit 1

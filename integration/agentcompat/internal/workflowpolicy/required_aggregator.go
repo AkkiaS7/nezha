@@ -1,10 +1,14 @@
 package workflowpolicy
 
 import (
+	_ "embed"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+//go:embed nezha_required_gate.txt
+var nezhaRequiredGate string
 
 func (c *checker) checkRequiredAggregator(jobs *yaml.Node) {
 	aggregatorName := map[Repository]string{
@@ -33,9 +37,34 @@ func (c *checker) checkRequiredAggregator(jobs *yaml.Node) {
 		c.reject(RuleWorkflowStructure, at("$.jobs."+aggregatorName+".if", aggregator), "required quality aggregator must use if: always()")
 	}
 	steps, hasSteps := mappingValue(aggregator, "steps")
-	if !hasSteps || !hasRequiredSuccessChecks(steps, requiredJobs) {
+	if !hasSteps || !(hasRequiredSuccessChecks(steps, requiredJobs) ||
+		c.repository == RepositoryNezha && hasNezhaCapacityGate(steps)) {
 		c.reject(RuleWorkflowStructure, at("$.jobs."+aggregatorName+".steps", aggregator), "required quality aggregator must test every blocking job result for success")
 	}
+}
+
+func hasNezhaCapacityGate(steps *yaml.Node) bool {
+	if steps == nil || steps.Kind != yaml.SequenceNode || len(steps.Content) != 2 {
+		return false
+	}
+	step := steps.Content[0]
+	run, _ := mappingValue(step, "run")
+	command, _ := scalarString(run)
+	cancellationStep := steps.Content[1]
+	// YAML normalizes line endings, while go:embed preserves the checkout bytes.
+	expectedCommand := strings.ReplaceAll(nezhaRequiredGate, "\r\n", "\n")
+	return strings.TrimSpace(command) == strings.TrimSpace(expectedCommand) &&
+		hasStepValue(step, "if", "${{ !cancelled() && github.event_name != 'push' }}") &&
+		hasStepValue(step, "shell", "bash") &&
+		hasStepValue(cancellationStep, "if", "${{ cancelled() }}") &&
+		hasStepValue(cancellationStep, "shell", "bash") &&
+		hasStepValue(cancellationStep, "run", "exit 1")
+}
+
+func hasStepValue(step *yaml.Node, key, expected string) bool {
+	node, _ := mappingValue(step, key)
+	value, ok := scalarString(node)
+	return ok && value == expected
 }
 
 func hasExactRequiredNeeds(node *yaml.Node, requiredJobs []string) bool {
