@@ -2,7 +2,11 @@ package singleton
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,8 +33,9 @@ func newHistoryCleanupTestDB(t *testing.T) {
 
 	DB, TSDBShared, BackupShared = db, nil, nil
 	historyCleanupPause = 0
-	diskFreeFunc = func(string) int64 { return 0 }
+	diskFreeFunc = func(string) (int64, error) { return 0, errors.New("unknown") }
 	setHistoryJob(model.HistoryCleanupJob{State: model.HistoryCleanupIdle})
+	forgetHistoryCount()
 	t.Cleanup(func() {
 		// A job still running would use the closed database.
 		dbMaintenanceMu.Lock()
@@ -39,6 +44,7 @@ func newHistoryCleanupTestDB(t *testing.T) {
 		DB, TSDBShared, BackupShared = originalDB, originalTSDB, originalBackup
 		historyCleanupPause, diskFreeFunc = originalPause, originalDiskFree
 		setHistoryJob(model.HistoryCleanupJob{State: model.HistoryCleanupIdle})
+		forgetHistoryCount()
 	})
 }
 
@@ -169,7 +175,7 @@ func TestHistoryCleanupLongRetentionKeepsSummariesOfThatAge(t *testing.T) {
 func TestHistoryCleanupSkipsVacuumWithoutDiskSpace(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	f := seedHistory(t, time.Now(), 0)
-	diskFreeFunc = func(string) int64 { return 1 }
+	diskFreeFunc = func(string) (int64, error) { return 1, nil }
 
 	_, err := StartHistoryCleanup(7, model.HistoryVacuumModeOnline)
 	require.NoError(t, err)
@@ -322,4 +328,196 @@ func TestBackupOptionsShareDatabaseLock(t *testing.T) {
 	require.ErrorIs(t, err, ErrDatabaseBusy)
 	require.ErrorIs(t, PerformMaintenance(), ErrDatabaseBusy)
 	opts.DatabaseLock.Unlock()
+}
+
+// A full disk is a measured 0 and refuses VACUUM; only a free space that
+// cannot be read is left unchecked.
+func TestVacuumHasSpaceTellsFullFromUnknown(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	st, err := readDBFileStats(context.Background())
+	require.NoError(t, err)
+
+	diskFreeFunc = func(string) (int64, error) { return 0, nil }
+	require.False(t, vacuumHasSpace(st), "full data and temporary file systems")
+
+	tempDir := os.TempDir()
+	diskFreeFunc = func(dir string) (int64, error) {
+		if dir == tempDir {
+			return 0, nil
+		}
+		return 1 << 40, nil
+	}
+	require.False(t, vacuumHasSpace(st), "full temporary file system")
+
+	diskFreeFunc = func(string) (int64, error) { return 0, errors.New("unknown") }
+	require.True(t, vacuumHasSpace(st), "unknown free space is not checked")
+
+	diskFreeFunc = func(string) (int64, error) { return 1 << 40, nil }
+	require.True(t, vacuumHasSpace(st))
+}
+
+// A cleanup asked to compact on a full disk deletes the rows but skips the
+// VACUUM instead of filling the disk.
+func TestHistoryCleanupSkipsVacuumOnFullDisk(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	f := seedHistory(t, time.Now(), 0)
+	diskFreeFunc = func(string) (int64, error) { return 0, nil }
+
+	_, err := StartHistoryCleanup(7, model.HistoryVacuumModeOnline)
+	require.NoError(t, err)
+	job := waitHistoryCleanup(t)
+	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+	require.Equal(t, int64(f.deleted), job.DeletedRows)
+	require.Equal(t, model.HistoryVacuumInsufficientDisk, job.VacuumSkipped)
+}
+
+// A cleanup requested while VACUUM holds the database reports it busy right
+// away, before reading anything; while the database is locked, the usage
+// fails instead of claiming there is no history table.
+func TestHistoryCleanupBusyBeforeReadingTheDatabase(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	seedHistory(t, time.Now(), 0)
+	sqlDB, err := DB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, DB.Exec("PRAGMA busy_timeout = 100").Error)
+
+	// Another connection holds SQLite's exclusive lock, as VACUUM does.
+	st, err := readDBFileStats(context.Background())
+	require.NoError(t, err)
+	other, err := gorm.Open(sqlite.Open(st.path), &gorm.Config{})
+	require.NoError(t, err)
+	otherDB, err := other.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = otherDB.Close() })
+	conn, err := otherDB.Conn(context.Background())
+	require.NoError(t, err)
+	_, err = conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE")
+	require.NoError(t, err)
+
+	dbMaintenanceMu.Lock()
+	started := time.Now()
+	_, err = StartHistoryCleanup(30, model.HistoryVacuumModeOnline)
+	require.ErrorIs(t, err, ErrDatabaseBusy)
+	require.Less(t, time.Since(started), 50*time.Millisecond, "refused without waiting for the database")
+	dbMaintenanceMu.Unlock()
+
+	_, err = GetDatabaseUsage(context.Background(), 0)
+	require.Error(t, err, "a locked database is not a missing history table")
+	_, err = StartHistoryCleanup(30, model.HistoryVacuumModeOnline)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrServiceHistoryUnavailable)
+	require.True(t, dbMaintenanceMu.TryLock(), "a failed start releases the lock")
+	dbMaintenanceMu.Unlock()
+
+	_, err = conn.ExecContext(context.Background(), "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	usage, err := GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.True(t, usage.HistoryAvailable)
+}
+
+// Validation failures after the lock is taken release it.
+func TestHistoryCleanupReleasesTheLockOnRefusal(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	require.NoError(t, DB.Migrator().DropTable(&model.ServiceHistory{}))
+	_, err := StartHistoryCleanup(30, model.HistoryVacuumModeNone)
+	require.ErrorIs(t, err, ErrServiceHistoryUnavailable)
+	require.True(t, dbMaintenanceMu.TryLock())
+	dbMaintenanceMu.Unlock()
+}
+
+// The usage counts the rows once per historyCountTTL, approximates them from
+// the ids when the count times out, and counts again after a job finished.
+func TestDatabaseUsageBoundsAndCachesTheRowCount(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	f := seedHistory(t, time.Now(), 3)
+	total := int64(f.kept + f.deleted)
+
+	usage, err := GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, total, usage.HistoryRows)
+	require.False(t, usage.HistoryRowsApproximate)
+
+	// Within the TTL the cached count is returned.
+	require.NoError(t, DB.Exec("DELETE FROM service_histories WHERE id = (SELECT MAX(id) FROM service_histories)").Error)
+	usage, err = GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, total, usage.HistoryRows)
+
+	// A finished job drops the cache; a count that times out is
+	// approximated from the ids and marked.
+	original := historyCountTimeout
+	// A deadline already in the past: context.WithTimeout cancels at once
+	// on every platform. A tiny positive one (1ns) can still be in the
+	// future on a coarse clock (Windows), and the count then wins the race.
+	historyCountTimeout = -time.Second
+	t.Cleanup(func() { historyCountTimeout = original })
+	setHistoryJob(model.HistoryCleanupJob{State: model.HistoryCleanupSucceeded})
+	var span int64
+	require.NoError(t, DB.Raw(historyIDSpanQuery).Row().Scan(&span))
+	usage, err = GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, span, usage.HistoryRows)
+	require.True(t, usage.HistoryRowsApproximate)
+
+	historyCountTimeout = original
+	forgetHistoryCount()
+	usage, err = GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, total-1, usage.HistoryRows)
+	require.False(t, usage.HistoryRowsApproximate)
+}
+
+// queryPlan returns the EXPLAIN QUERY PLAN details of query.
+func queryPlan(t *testing.T, query string, args ...any) string {
+	t.Helper()
+	rows, err := DB.Raw("EXPLAIN QUERY PLAN "+query, args...).Rows()
+	require.NoError(t, err)
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(t, rows.Scan(&id, &parent, &notUsed, &detail))
+		plan = append(plan, detail)
+	}
+	require.NoError(t, rows.Err())
+	return strings.Join(plan, "\n")
+}
+
+// Each delete reads one id window through the rowid, not the rows the
+// condition skips: the plan is a rowid range search with every index layout.
+// The id bounds of the walk and of the approximate count are rowid seeks
+// too; none of these queries scans the table.
+func TestHistoryQueriesSeekTheRowid(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	cond, args := historyCleanupCondition(historyCleanupSteps(time.Now(), 7))
+	plan := queryPlan(t, fmt.Sprintf(historyWindowDelete, cond), append([]any{1, 1 + historyCleanupBatchSize}, args...)...)
+	require.Contains(t, plan, "SEARCH service_histories USING INTEGER PRIMARY KEY (rowid>")
+	for _, q := range []string{historyIDSpanQuery, historyIDBoundsQuery} {
+		plan := queryPlan(t, q)
+		require.Contains(t, plan, "SEARCH service_histories", q)
+		require.NotContains(t, plan, "SCAN service_histories", q)
+	}
+	// The combined form scans: the queries must stay split.
+	require.Contains(t, queryPlan(t, "SELECT MIN(id), MAX(id) FROM service_histories"), "SCAN service_histories")
+}
+
+// The windows jump over ids no row has and still reach every row.
+func TestHistoryCleanupSkipsIDGaps(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	f := seedHistory(t, time.Now(), 10)
+	old := model.ServiceHistory{ID: 1 << 40, ServiceID: 999, ServerID: 1, CreatedAt: time.Now()}
+	require.NoError(t, DB.Create(&old).Error)
+
+	_, err := StartHistoryCleanup(7, model.HistoryVacuumModeNone)
+	require.NoError(t, err)
+	job := waitHistoryCleanup(t)
+	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+	require.Equal(t, int64(f.deleted+1), job.DeletedRows)
+	var left int64
+	require.NoError(t, DB.Model(&model.ServiceHistory{}).Count(&left).Error)
+	require.Equal(t, int64(f.kept), left)
 }
