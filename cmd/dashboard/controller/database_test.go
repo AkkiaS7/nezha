@@ -2,6 +2,8 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -258,4 +260,71 @@ func TestDatabaseRoutesAccessControl(t *testing.T) {
 	// The administrator's web session still reads the usage.
 	rec := env.as(env.adminCaller(), "GET", "/api/v1/database/usage", nil)
 	require.True(t, decodeResponse[any](t, rec).Success, rec.Body.String())
+}
+
+// Internal failures of the database maintenance endpoints, such as a config
+// file that cannot be written, are logged and answered with the generic
+// database error; their text, which may name host paths, never reaches the
+// client. The defined user errors keep their messages.
+func TestDatabaseInternalErrorsAreNotExposed(t *testing.T) {
+	oldLocalizer, oldDB, oldConf, oldTSDB := singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared
+	t.Cleanup(func() {
+		singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared = oldLocalizer, oldDB, oldConf, oldTSDB
+	})
+	singleton.Localizer = i18n.NewLocalizer("en_US", "nezha", "translations", i18n.Translations)
+	singleton.TSDBShared = nil
+
+	pathErr := &os.PathError{Op: "open", Path: filepath.Join("srv", "secret-dir", "config.yaml"), Err: fs.ErrPermission}
+	for _, err := range []error{pathErr, fmt.Errorf("stat database: %w", pathErr), errors.New("the database is not open")} {
+		got := localizeDatabaseError(err)
+		var ge *gormError
+		require.ErrorAs(t, got, &ge, err.Error())
+	}
+	for _, err := range databaseUserErrors {
+		got := localizeDatabaseError(fmt.Errorf("wrapped: %w", err))
+		var ge *gormError
+		require.False(t, errors.As(got, &ge), err.Error())
+	}
+
+	dbDir := t.TempDir()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(dbDir, "sqlite.db")), &gorm.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	require.NoError(t, db.AutoMigrate(&model.Service{}, &model.ServiceHistory{}))
+	singleton.DB = db
+
+	// The config file was read, then its directory was replaced by a file:
+	// saving fails with an *os.PathError that names the directory.
+	cfgDir := filepath.Join(t.TempDir(), "private-config-dir")
+	require.NoError(t, os.Mkdir(cfgDir, 0o700))
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("jwt_secret_key: test\nagent_secret_key: agent\n"), 0o600))
+	cfg := &model.Config{}
+	require.NoError(t, cfg.Read(cfgPath, nil))
+	singleton.Conf = &singleton.ConfigClass{Config: cfg}
+	require.NoError(t, os.RemoveAll(cfgDir))
+	require.NoError(t, os.WriteFile(cfgDir, nil, 0o600))
+	_, err = singleton.SetAutoHistoryRetentionDays(30)
+	var pe *os.PathError
+	require.ErrorAs(t, err, &pe)
+	require.Contains(t, err.Error(), "private-config-dir")
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.PUT("/api/v1/database/history-retention", commonHandler(setHistoryRetention))
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("PUT", "/api/v1/database/history-retention", strings.NewReader(`{"retention_days":30}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+
+	var resp model.CommonResponse[any]
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.False(t, resp.Success)
+	require.Equal(t, "database error", resp.Error)
+	require.NotContains(t, w.Body.String(), "private-config-dir")
+	require.Zero(t, cfg.AutoHistoryRetentionDays())
 }
