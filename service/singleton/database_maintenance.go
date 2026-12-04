@@ -592,22 +592,20 @@ func StartDatabaseCompaction(vacuumMode string) (model.HistoryCleanupJob, error)
 	if DB == nil {
 		return model.HistoryCleanupJob{}, errors.New("the database is not open")
 	}
+	// As in StartHistoryCleanup, take the lock before reading the
+	// database, so a request during a VACUUM learns that it is busy.
+	if !dbMaintenanceMu.TryLock() {
+		return model.HistoryCleanupJob{}, ErrDatabaseBusy
+	}
 	st, err := readDBFileStats(context.Background())
 	if err != nil {
+		dbMaintenanceMu.Unlock()
 		return model.HistoryCleanupJob{}, err
 	}
 	dbPath := st.path
 	if vacuumMode == model.HistoryVacuumModeRestart && !restartAvailable(dbPath) {
-		return model.HistoryCleanupJob{}, ErrRestartUnavailable
-	}
-	if !dbMaintenanceMu.TryLock() {
-		return model.HistoryCleanupJob{}, ErrDatabaseBusy
-	}
-	// The statistics were read before the lock; a job that ran in between
-	// may have changed them.
-	if st, err = readDBFileStats(context.Background()); err != nil {
 		dbMaintenanceMu.Unlock()
-		return model.HistoryCleanupJob{}, err
+		return model.HistoryCleanupJob{}, ErrRestartUnavailable
 	}
 	state := model.HistoryCleanupVacuuming
 	if vacuumMode == model.HistoryVacuumModeRestart {
