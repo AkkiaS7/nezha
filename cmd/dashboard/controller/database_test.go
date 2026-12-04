@@ -72,11 +72,6 @@ func TestDatabaseCompactRejectsInvalidBody(t *testing.T) {
 func TestSetHistoryRetentionValidationAndPersistence(t *testing.T) {
 	oldLocalizer, oldDB, oldConf, oldTSDB := singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared
 	t.Cleanup(func() {
-		if singleton.DB != nil && singleton.DB != oldDB {
-			if sqlDB, err := singleton.DB.DB(); err == nil {
-				_ = sqlDB.Close()
-			}
-		}
 		singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared = oldLocalizer, oldDB, oldConf, oldTSDB
 	})
 	singleton.Localizer = i18n.NewLocalizer("en_US", "nezha", "translations", i18n.Translations)
@@ -85,6 +80,13 @@ func TestSetHistoryRetentionValidationAndPersistence(t *testing.T) {
 	dir := t.TempDir()
 	db, err := gorm.Open(sqlite.Open(filepath.Join(dir, "sqlite.db")), &gorm.Config{})
 	require.NoError(t, err)
+	// Registered after t.TempDir so it runs first: Windows cannot remove
+	// the directory while the database file is open.
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	require.NoError(t, db.AutoMigrate(&model.Service{}, &model.ServiceHistory{}))
 	singleton.DB = db
 
@@ -140,6 +142,7 @@ func TestSetHistoryRetentionValidationAndPersistence(t *testing.T) {
 	raw, err := json.Marshal(usage)
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"auto_retention_days":0`)
+
 }
 
 // The database maintenance errors are in the catalogue: English is the
@@ -159,8 +162,8 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 	require.Equal(t, "vacuum mode must be online or restart", localizeDatabaseError(singleton.ErrInvalidCompactMode).Error())
 
 	for lang, want := range map[string][]string{
-		"zh_CN": {"保留天数必须在 1 到 3650 之间", "自动清理保留天数必须为 0 或在 7 到 3650 之间", "服务监控历史未存储在 SQLite 数据库中", "另一个数据库清理或维护正在进行", "压缩方式必须是 none、online 或 restart", "压缩方式必须是 online 或 restart", "面板无法自动重启，不能使用“重启时压缩”"},
-		"zh_TW": {"保留天數必須介於 1 到 3650 之間", "自動清理保留天數必須為 0 或介於 7 到 3650 之間", "服務監控歷史未儲存在 SQLite 資料庫中", "另一個資料庫清理或維護作業正在進行", "壓縮方式必須是 none、online 或 restart", "壓縮方式必須是 online 或 restart", "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"},
+		"zh_CN": {"保留天数必须在 1 到 3650 之间", "自动清理保留天数必须为 0 或在 7 到 3650 之间", "服务监控历史未存储在 SQLite 数据库中", "另一个数据库清理或维护正在进行", "压缩方式必须是 none、online 或 restart", "压缩方式必须是 online 或 restart", "面板无法自动重启，不能使用“重启时压缩”", "磁盘剩余空间不足，无法在重启时压缩数据库；未删除任何数据"},
+		"zh_TW": {"保留天數必須介於 1 到 3650 之間", "自動清理保留天數必須為 0 或介於 7 到 3650 之間", "服務監控歷史未儲存在 SQLite 資料庫中", "另一個資料庫清理或維護作業正在進行", "壓縮方式必須是 none、online 或 restart", "壓縮方式必須是 online 或 restart", "面板無法自動重新啟動，不能使用「重新啟動時壓縮」", "磁碟剩餘空間不足，無法在重新啟動時壓縮資料庫；未刪除任何資料"},
 	} {
 		singleton.Localizer = i18n.NewLocalizer(lang, "nezha", "translations", i18n.Translations)
 		require.Equal(t, want[0], localizeDatabaseError(singleton.ErrInvalidRetentionDays).Error(), lang)
@@ -171,6 +174,7 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 		require.Equal(t, want[4], localizeDatabaseError(singleton.ErrInvalidVacuumMode).Error(), lang)
 		require.Equal(t, want[5], localizeDatabaseError(singleton.ErrInvalidCompactMode).Error(), lang)
 		require.Equal(t, want[6], localizeDatabaseError(singleton.ErrRestartUnavailable).Error(), lang)
+		require.Equal(t, want[7], localizeDatabaseError(singleton.ErrRestartVacuumInsufficientDisk).Error(), lang)
 	}
 
 	entries, err := fs.ReadDir(i18n.Translations, "translations")
@@ -178,6 +182,7 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 	require.NotEmpty(t, entries)
 	const enCompactMsg = "vacuum mode must be online or restart"
 	const enAutoRetentionMsg = "auto cleanup retention days must be 0 or between 7 and 3650"
+	const enRestartDiskMsg = "not enough free disk space to compact the database while restarting; nothing was deleted"
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -202,6 +207,13 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 			require.Equal(t, enAutoRetentionMsg, gotAuto, lang)
 		} else {
 			require.NotEqual(t, enAutoRetentionMsg, gotAuto, "locale %s must translate auto retention invalid days", lang)
+		}
+
+		gotDisk := localizeDatabaseError(singleton.ErrRestartVacuumInsufficientDisk).Error()
+		if lang == "en_US" {
+			require.Equal(t, enRestartDiskMsg, gotDisk, lang)
+		} else {
+			require.NotEqual(t, enRestartDiskMsg, gotDisk, "locale %s must translate restart compaction disk space", lang)
 		}
 	}
 }

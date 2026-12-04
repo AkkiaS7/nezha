@@ -24,6 +24,10 @@ var (
 	ErrInvalidVacuumMode         = errors.New("invalid vacuum mode")
 	ErrInvalidCompactMode        = errors.New("vacuum mode must be online or restart")
 	ErrRestartUnavailable        = errors.New("the dashboard cannot restart itself")
+	// ErrRestartVacuumInsufficientDisk rejects a cleanup that would compact
+	// while restarting before it deletes anything: the full VACUUM on restart
+	// would be skipped for lack of disk space.
+	ErrRestartVacuumInsufficientDisk = errors.New("not enough free disk space to compact the database while restarting")
 )
 
 const (
@@ -412,6 +416,14 @@ func StartHistoryCleanup(retentionDays int, vacuumMode string) (model.HistoryCle
 	if !dbMaintenanceMu.TryLock() {
 		return model.HistoryCleanupJob{}, ErrDatabaseBusy
 	}
+	if vacuumMode == model.HistoryVacuumModeRestart {
+		// Checked under the lock, from statistics read after any job that
+		// ran in between, and before anything is deleted.
+		if err := checkRestartVacuumSpace(context.Background(), retentionDays); err != nil {
+			dbMaintenanceMu.Unlock()
+			return model.HistoryCleanupJob{}, err
+		}
+	}
 	job := model.HistoryCleanupJob{
 		State:         model.HistoryCleanupDeleting,
 		Trigger:       model.HistoryCleanupTriggerManual,
@@ -435,6 +447,44 @@ func StartHistoryCleanup(retentionDays int, vacuumMode string) (model.HistoryCle
 		}
 	}()
 	return job, nil
+}
+
+// restartVacuumRequiredSize is the free disk space the full VACUUM run on
+// restart needs after a cleanup with e: the database as it is now plus its
+// compacted copy (db_size + size_after). This is vacuum_required_size of a
+// non-incremental database; an incremental one reports 0 there because online
+// reclamation works in place, but a compaction while restarting is always a
+// full VACUUM. Clients compute the same from GET /database/usage.
+func restartVacuumRequiredSize(st dbFileStats, e *model.HistoryCleanupEstimate) int64 {
+	return st.size() + e.SizeAfter
+}
+
+// checkRestartVacuumSpace returns ErrRestartVacuumInsufficientDisk when the
+// disk is known to lack the space the full VACUUM on restart needs after a
+// cleanup with retentionDays, so the cleanup is refused before it deletes
+// history. It also checks SQLite's temporary directory for the compacted
+// copy, as the compaction on start does. An unknown free space (0) is not
+// checked.
+func checkRestartVacuumSpace(ctx context.Context, retentionDays int) error {
+	st, err := readDBFileStats(ctx)
+	if err != nil {
+		return err
+	}
+	var total int64
+	if err := DB.WithContext(ctx).Model(&model.ServiceHistory{}).Count(&total).Error; err != nil {
+		return err
+	}
+	e, err := estimateHistoryCleanup(ctx, retentionDays, st, total)
+	if err != nil {
+		return err
+	}
+	if free := st.diskFree(); free > 0 && free < restartVacuumRequiredSize(st, e) {
+		return ErrRestartVacuumInsufficientDisk
+	}
+	if free := diskFreeFunc(os.TempDir()); free > 0 && free < e.SizeAfter {
+		return ErrRestartVacuumInsufficientDisk
+	}
+	return nil
 }
 
 // failMaintenanceJob publishes job as failed with err.

@@ -99,17 +99,21 @@ func (c *ConfigClass) CommitOnlineHistoryRetention(days *int, persist func() err
 	return nil
 }
 
-// CommitAutoHistoryRetention applies an automatic service history retention
-// change with persistence, rolling back the in-memory value on save failure.
+// CommitAutoHistoryRetention persists an automatic service history retention
+// change and only then publishes it to AutoHistoryRetentionDays, which the
+// automatic cleanup reads: while persist runs, and after it fails, the
+// cleanup still sees the previous, saved policy. On failure the value staged
+// for saving is rolled back.
 func (c *ConfigClass) CommitAutoHistoryRetention(days int, persist func() error) error {
 	c.serviceHistoryRetentionMu.Lock()
 	defer c.serviceHistoryRetentionMu.Unlock()
 	previous := c.AutoHistoryRetentionDays()
-	c.SetAutoHistoryRetentionDays(days)
+	c.StageAutoHistoryRetentionDays(days)
 	if err := persist(); err != nil {
-		c.SetAutoHistoryRetentionDays(previous)
+		c.StageAutoHistoryRetentionDays(previous)
 		return err
 	}
+	c.PublishAutoHistoryRetentionDays(days)
 	return nil
 }
 

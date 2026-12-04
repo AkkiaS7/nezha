@@ -683,3 +683,7 @@ msgstr ""
 #, c-format
 msgid "auto cleanup retention days must be 0 or between %d and %d"
 msgstr ""
+
+#: cmd/dashboard/controller/database.go:129
+msgid "not enough free disk space to compact the database while restarting; nothing was deleted"
+msgstr ""

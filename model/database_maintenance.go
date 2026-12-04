@@ -116,8 +116,10 @@ type HistoryCleanupEstimate struct {
 	DeletableRows int64 `json:"deletable_rows"`
 	// EstimatedFreeSize is the expected shrink of the file after cleanup and compaction.
 	EstimatedFreeSize int64 `json:"estimated_free_size"`
-	// VacuumRequiredSize is the free disk space VACUUM needs after the cleanup,
-	// or 0 when the database is already in incremental mode and reclaims pages in place.
+	// VacuumRequiredSize is the free disk space an online VACUUM needs after
+	// the cleanup, or 0 when the database is already in incremental mode and
+	// online reclamation works in place. A compaction while restarting is
+	// always a full VACUUM and needs db_size + size_after whatever the mode.
 	VacuumRequiredSize int64 `json:"vacuum_required_size"`
 	// Approximate is true when the row count timed out and was approximated.
 	Approximate bool `json:"approximate"`

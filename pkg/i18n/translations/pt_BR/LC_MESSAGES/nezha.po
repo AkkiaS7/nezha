@@ -335,3 +335,7 @@ msgstr "o modo de compactação deve ser online ou restart"
 #, c-format
 msgid "auto cleanup retention days must be 0 or between %d and %d"
 msgstr "os dias de retenção da limpeza automática devem ser 0 ou entre %d e %d"
+
+#: cmd/dashboard/controller/database.go:129
+msgid "not enough free disk space to compact the database while restarting; nothing was deleted"
+msgstr "não há espaço livre em disco suficiente para compactar o banco de dados ao reiniciar; nada foi excluído"
