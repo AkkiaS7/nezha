@@ -58,9 +58,9 @@ func TestPolicy_RejectsInvalidRequiredAggregator(t *testing.T) {
 			invalidText: "if: ${{ success() }}",
 		},
 		{
-			name:        "tests result only mentioned",
-			currentText: "test \"${{ needs.tests.result }}\" = success",
-			invalidText: "printf '%s success\\n' \"${{ needs.tests.result }}\"",
+			name:        "unknown matrix result allowed",
+			currentText: "*) exit 1 ;;",
+			invalidText: "*) ;;",
 		},
 		{
 			name:        "quality result only mentioned",
@@ -73,19 +73,19 @@ func TestPolicy_RejectsInvalidRequiredAggregator(t *testing.T) {
 			invalidText: "printf '%s success\\n' \"${{ needs.agentcompat-stress.result }}\"",
 		},
 		{
-			name: "success checks defined but not executed",
-			currentText: strings.Join([]string{
-				"test \"${{ needs.tests.result }}\" = success",
-				"test \"${{ needs.linux-race-quality.result }}\" = success",
-				"test \"${{ needs.agentcompat-stress.result }}\" = success",
-			}, "\n          "),
-			invalidText: strings.Join([]string{
-				"check_results() {",
-				"  test \"${{ needs.tests.result }}\" = success",
-				"  test \"${{ needs.linux-race-quality.result }}\" = success",
-				"  test \"${{ needs.agentcompat-stress.result }}\" = success",
-				"}",
-			}, "\n          "),
+			name:        "cancelled workflow allowed",
+			currentText: "        run: exit 1",
+			invalidText: "        run: exit 0",
+		},
+		{
+			name:        "cancellation guard never runs",
+			currentText: "        if: ${{ cancelled() }}",
+			invalidText: "        if: ${{ false }}",
+		},
+		{
+			name:        "runner allocation ignored",
+			currentText: "and .runner_id == 0 and .steps == []",
+			invalidText: "and .steps == []",
 		},
 	}
 	for _, variant := range workflowVariants {
