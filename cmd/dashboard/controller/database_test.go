@@ -221,6 +221,74 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 	}
 }
 
+// The database maintenance routes are administrator resources under the
+// nezha:admin:* scope, like PATCH /setting and POST /maintenance: tokens with
+// nezha:admin:* or nezha:* reach them, tokens with other scopes do not,
+// members are refused, and cookie writes need the CSRF pair.
+func TestDatabaseRoutesAccessControl(t *testing.T) {
+	env := newBackupTestEnv(t)
+	// Further tokens of the administrator (env.pat carries nezha:*).
+	mint := func(plain string, scopes ...string) string {
+		tok := model.APIToken{UserID: 1, Name: plain[4:5], TokenHash: model.HashAPIToken(plain)}
+		tok.SetScopes(scopes)
+		require.NoError(t, singleton.DB.Create(&tok).Error)
+		return plain
+	}
+	adminPAT := mint("nzp_"+strings.Repeat("b", 32)+"_1", model.ScopeAdminAll)
+	serverPAT := mint("nzp_"+strings.Repeat("c", 32)+"_1", model.ScopeServerRead, model.ScopeServiceRead)
+
+	// Invalid requests reach the handlers past the scope check without
+	// starting a job or changing the retention.
+	invalid := []struct {
+		method, path string
+		body         map[string]any
+	}{
+		{"POST", "/api/v1/database/history-cleanup", map[string]any{"retention_days": 0}},
+		{"POST", "/api/v1/database/compact", map[string]any{"vacuum_mode": "later"}},
+		{"PUT", "/api/v1/database/history-retention", map[string]any{"retention_days": -1}},
+	}
+	for _, pat := range []string{env.pat, adminPAT} {
+		rec := env.as(backupCaller{pat: pat}, "GET", "/api/v1/database/usage", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.True(t, decodeResponse[any](t, rec).Success, rec.Body.String())
+		for _, r := range invalid {
+			rec = env.as(backupCaller{pat: pat}, r.method, r.path, r.body)
+			require.Equal(t, http.StatusOK, rec.Code, "%s %s: %s", r.method, r.path, rec.Body.String())
+			require.False(t, decodeResponse[any](t, rec).Success, rec.Body.String())
+			require.NotContains(t, rec.Body.String(), "ApiErrorForbidden", "%s %s", r.method, r.path)
+		}
+	}
+	require.Zero(t, singleton.Conf.AutoHistoryRetentionDays())
+
+	routes := []struct{ method, path string }{
+		{"GET", "/api/v1/database/usage"},
+		{"POST", "/api/v1/database/history-cleanup"},
+		{"POST", "/api/v1/database/compact"},
+		{"PUT", "/api/v1/database/history-retention"},
+	}
+	for _, r := range routes {
+		body := map[string]any{"retention_days": 30, "vacuum_mode": "online"}
+		rec := env.as(backupCaller{pat: serverPAT}, r.method, r.path, body)
+		require.Equal(t, http.StatusForbidden, rec.Code, "PAT without nezha:admin:* %s %s: %s", r.method, r.path, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "api token lacks scope nezha:admin:*")
+
+		rec = env.as(backupCaller{cookie: env.member, csrf: env.csrf}, r.method, r.path, body)
+		resp := decodeResponse[any](t, rec)
+		require.False(t, resp.Success, "member %s %s", r.method, r.path)
+		require.Contains(t, resp.Error, "permission denied", "member %s %s", r.method, r.path)
+
+		if r.method != "GET" {
+			rec = env.as(backupCaller{cookie: env.admin}, r.method, r.path, body)
+			require.Equal(t, http.StatusForbidden, rec.Code, "no CSRF %s %s", r.method, r.path)
+			require.Contains(t, rec.Body.String(), "CSRF")
+		}
+	}
+
+	// The administrator's web session reads the usage.
+	rec := env.as(env.adminCaller(), "GET", "/api/v1/database/usage", nil)
+	require.True(t, decodeResponse[any](t, rec).Success, rec.Body.String())
+}
+
 // Internal failures of the database maintenance endpoints, such as a config
 // file that cannot be written, are logged and answered with the generic
 // database error; their text, which may name host paths, never reaches the
@@ -286,45 +354,4 @@ func TestDatabaseInternalErrorsAreNotExposed(t *testing.T) {
 	require.Equal(t, "database error", resp.Error)
 	require.NotContains(t, w.Body.String(), "private-config-dir")
 	require.Zero(t, cfg.AutoHistoryRetentionDays())
-}
-
-// Database maintenance deletes history and can restart the dashboard, so its
-// routes refuse API tokens even when they carry nezha:* or nezha:admin:*,
-// refuse members, and need the CSRF pair for writes, like the backup routes.
-func TestDatabaseRoutesAccessControl(t *testing.T) {
-	env := newBackupTestEnv(t)
-	// A second token of the administrator, scoped to nezha:admin:* only
-	// (env.pat carries nezha:*).
-	adminPAT := "nzp_" + strings.Repeat("b", 32) + "_1"
-	tok := model.APIToken{UserID: 1, Name: "admin", TokenHash: model.HashAPIToken(adminPAT)}
-	tok.SetScopes([]string{model.ScopeAdminAll})
-	require.NoError(t, singleton.DB.Create(&tok).Error)
-	routes := []struct{ method, path string }{
-		{"GET", "/api/v1/database/usage"},
-		{"POST", "/api/v1/database/history-cleanup"},
-		{"POST", "/api/v1/database/compact"},
-		{"PUT", "/api/v1/database/history-retention"},
-	}
-	for _, r := range routes {
-		for _, pat := range []string{env.pat, adminPAT} {
-			rec := env.as(backupCaller{pat: pat}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
-			require.Equal(t, http.StatusForbidden, rec.Code, "PAT %s %s: %s", r.method, r.path, rec.Body.String())
-			require.Contains(t, rec.Body.String(), "ApiErrorForbidden")
-		}
-
-		rec := env.as(backupCaller{cookie: env.member, csrf: env.csrf}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
-		resp := decodeResponse[any](t, rec)
-		require.False(t, resp.Success, "member %s %s", r.method, r.path)
-		require.Contains(t, resp.Error, "permission denied", "member %s %s", r.method, r.path)
-
-		if r.method != "GET" {
-			rec = env.as(backupCaller{cookie: env.admin}, r.method, r.path, map[string]any{"retention_days": 30, "vacuum_mode": "online"})
-			require.Equal(t, http.StatusForbidden, rec.Code, "no CSRF %s %s", r.method, r.path)
-			require.Contains(t, rec.Body.String(), "CSRF")
-		}
-	}
-
-	// The administrator's web session still reads the usage.
-	rec := env.as(env.adminCaller(), "GET", "/api/v1/database/usage", nil)
-	require.True(t, decodeResponse[any](t, rec).Success, rec.Body.String())
 }
