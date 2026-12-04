@@ -689,3 +689,7 @@ msgid ""
 msgstr ""
 "登入被拒絕：請求的 Origin 與面板收到的 Host 不一致。如果使用了反向代理，請確"
 "認它原樣轉發了瀏覽器的 Host 請求標頭（包括連接埠）。"
+
+#: cmd/dashboard/controller/database.go:102
+msgid "vacuum mode must be online or restart"
+msgstr "壓縮方式必須是 online 或 restart"
