@@ -422,6 +422,59 @@ func TestSavedEmptySettingsOverrideEnvironment(t *testing.T) {
 	})
 }
 
+func TestSaveAutoHistoryRetentionDaysFailureKeepsPreviousValue(t *testing.T) {
+	file := newTempConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 30\n")
+	t.Cleanup(func() { os.Remove(file) })
+	c := &Config{}
+	if err := c.Read(file, nil); err != nil {
+		t.Fatalf("read config failed: %v", err)
+	}
+
+	// A file in place of the config directory makes the write fail.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := c.filePath
+	c.filePath = filepath.Join(blocker, "config.yaml")
+	if err := c.SaveAutoHistoryRetentionDays(90); err == nil {
+		t.Fatal("expected the save to fail")
+	}
+	if got := c.AutoHistoryRetentionDays(); got != 30 {
+		t.Fatalf("expected 30 after a failed save, got %d", got)
+	}
+	if c.ServiceHistoryRetentionDays != 30 {
+		t.Fatalf("expected the public field restored to 30, got %d", c.ServiceHistoryRetentionDays)
+	}
+
+	// The next ordinary save writes the previous value, not the rejected one.
+	c.filePath = path
+	if err := c.Save(); err != nil {
+		t.Fatalf("save config failed: %v", err)
+	}
+	reloaded := &Config{}
+	if err := reloaded.Read(file, nil); err != nil {
+		t.Fatalf("reload config failed: %v", err)
+	}
+	if got := reloaded.AutoHistoryRetentionDays(); got != 30 {
+		t.Fatalf("expected 30 after reload, got %d", got)
+	}
+
+	if err := c.SaveAutoHistoryRetentionDays(90); err != nil {
+		t.Fatalf("save retention failed: %v", err)
+	}
+	if got := c.AutoHistoryRetentionDays(); got != 90 {
+		t.Fatalf("expected 90 after a successful save, got %d", got)
+	}
+	reloaded = &Config{}
+	if err := reloaded.Read(file, nil); err != nil {
+		t.Fatalf("reload config failed: %v", err)
+	}
+	if got := reloaded.AutoHistoryRetentionDays(); got != 90 {
+		t.Fatalf("expected 90 after reload, got %d", got)
+	}
+}
+
 func TestServiceHistoryRetentionDaysConfig(t *testing.T) {
 	t.Run("default disabled when absent", func(t *testing.T) {
 		file := newTempConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\n")

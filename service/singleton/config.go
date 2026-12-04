@@ -99,22 +99,15 @@ func (c *ConfigClass) CommitOnlineHistoryRetention(days *int, persist func() err
 	return nil
 }
 
-// CommitAutoHistoryRetention persists an automatic service history retention
-// change and only then publishes it to AutoHistoryRetentionDays, which the
-// automatic cleanup reads: while persist runs, and after it fails, the
-// cleanup still sees the previous, saved policy. On failure the value staged
-// for saving is rolled back.
-func (c *ConfigClass) CommitAutoHistoryRetention(days int, persist func() error) error {
+// CommitAutoHistoryRetention saves an automatic service history retention
+// change with persist, which writes the config file with days and publishes
+// it only when the write succeeds (model.Config.SaveAutoHistoryRetentionDays).
+// Changes are serialized; while persist runs, and after it fails, the
+// automatic cleanup and every other config save keep the previous value.
+func (c *ConfigClass) CommitAutoHistoryRetention(days int, persist func(days int) error) error {
 	c.serviceHistoryRetentionMu.Lock()
 	defer c.serviceHistoryRetentionMu.Unlock()
-	previous := c.AutoHistoryRetentionDays()
-	c.StageAutoHistoryRetentionDays(days)
-	if err := persist(); err != nil {
-		c.StageAutoHistoryRetentionDays(previous)
-		return err
-	}
-	c.PublishAutoHistoryRetentionDays(days)
-	return nil
+	return persist(days)
 }
 
 // SettingsSnapshot copies response fields without copying the retention mutex.

@@ -198,22 +198,31 @@ func TestSetAutoHistoryRetentionDaysPersistsAndValidates(t *testing.T) {
 	require.Zero(t, reloaded.AutoHistoryRetentionDays())
 }
 
-// A retention change is only visible to the automatic cleanup after it has
-// been saved: while the save blocks, and after it fails, a scheduled run keeps
-// the previous (disabled) policy and deletes nothing.
+// A retention change is only visible to the automatic cleanup, and only
+// written by other config saves, after its own save has succeeded: while the
+// save blocks, a scheduled run deletes nothing and a concurrent ordinary save
+// writes the previous policy; after the save fails, a reload still loads the
+// previous policy.
 func TestAutoHistoryCleanupIgnoresUnsavedRetention(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	cfgPath := setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\n")
 	f := seedHistory(t, time.Now(), 50)
 	total := int64(f.kept + f.deleted)
 	require.Positive(t, f.deleted)
+	reload := func() int {
+		t.Helper()
+		reloaded := &model.Config{}
+		require.NoError(t, reloaded.Read(cfgPath, nil))
+		return reloaded.AutoHistoryRetentionDays()
+	}
 
 	saving := make(chan struct{})
 	release := make(chan struct{})
 	saveErr := errors.New("disk full")
 	commitErr := make(chan error, 1)
 	go func() {
-		commitErr <- Conf.CommitAutoHistoryRetention(7, func() error {
+		commitErr <- Conf.CommitAutoHistoryRetention(7, func(days int) error {
+			require.Equal(t, 7, days)
 			close(saving)
 			<-release
 			return saveErr
@@ -230,22 +239,28 @@ func TestAutoHistoryCleanupIgnoresUnsavedRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, u.AutoRetentionDays)
 
+	// An ordinary settings save succeeds meanwhile without the candidate.
+	require.NoError(t, Conf.Save())
+	require.Zero(t, reload())
+
 	close(release)
 	require.ErrorIs(t, <-commitErr, saveErr)
 
-	// After the failed save the policy stays disabled, and a later save
-	// (of another setting) does not persist the rejected value.
+	// Right after the failure a restart loads the previous policy, and the
+	// running dashboard keeps it.
+	require.Zero(t, reload())
 	require.Zero(t, Conf.AutoHistoryRetentionDays())
 	RunAutoHistoryCleanup()
 	require.Equal(t, total, historyRowCount(t))
 	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
 	require.NoError(t, Conf.Save())
-	reloaded := &model.Config{}
-	require.NoError(t, reloaded.Read(cfgPath, nil))
-	require.Zero(t, reloaded.AutoHistoryRetentionDays())
+	require.Zero(t, reload())
 
-	// A successful save publishes the policy to the next run.
-	require.NoError(t, Conf.CommitAutoHistoryRetention(7, Conf.Config.Save))
+	// A successful save publishes the policy to the next run and to later saves.
+	require.NoError(t, Conf.CommitAutoHistoryRetention(7, Conf.Config.SaveAutoHistoryRetentionDays))
+	require.Equal(t, 7, reload())
+	require.NoError(t, Conf.Save())
+	require.Equal(t, 7, reload())
 	RunAutoHistoryCleanup()
 	require.Equal(t, int64(f.kept), historyRowCount(t))
 }
