@@ -1,4 +1,3 @@
-test "$WORKFLOW_CANCELLED" = false
 test "${{ needs.linux-race-quality.result }}" = success
 test "${{ needs.agentcompat-stress.result }}" = success
 

@@ -74,8 +74,13 @@ func TestPolicy_RejectsInvalidRequiredAggregator(t *testing.T) {
 		},
 		{
 			name:        "cancelled workflow allowed",
-			currentText: "test \"$WORKFLOW_CANCELLED\" = false",
-			invalidText: "echo \"$WORKFLOW_CANCELLED\"",
+			currentText: "        run: exit 1",
+			invalidText: "        run: exit 0",
+		},
+		{
+			name:        "cancellation guard never runs",
+			currentText: "        if: ${{ cancelled() }}",
+			invalidText: "        if: ${{ false }}",
 		},
 		{
 			name:        "runner allocation ignored",
