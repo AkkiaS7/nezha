@@ -171,7 +171,7 @@ func SetAutoHistoryRetentionDays(days int) (int, error) {
 	if Conf == nil || Conf.Config == nil {
 		return 0, errors.New("config is not initialized")
 	}
-	if err := Conf.CommitAutoHistoryRetention(days, Conf.Config.Save); err != nil {
+	if err := Conf.CommitAutoHistoryRetention(days, Conf.Config.SaveAutoHistoryRetentionDays); err != nil {
 		return 0, err
 	}
 	return days, nil
