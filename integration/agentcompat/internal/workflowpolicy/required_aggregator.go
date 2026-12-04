@@ -51,7 +51,9 @@ func hasNezhaCapacityGate(steps *yaml.Node) bool {
 	run, _ := mappingValue(step, "run")
 	command, _ := scalarString(run)
 	cancellationStep := steps.Content[1]
-	return strings.TrimSpace(command) == strings.TrimSpace(nezhaRequiredGate) &&
+	// YAML normalizes line endings, while go:embed preserves the checkout bytes.
+	expectedCommand := strings.ReplaceAll(nezhaRequiredGate, "\r\n", "\n")
+	return strings.TrimSpace(command) == strings.TrimSpace(expectedCommand) &&
 		hasStepValue(step, "if", "${{ !cancelled() && github.event_name != 'push' }}") &&
 		hasStepValue(step, "shell", "bash") &&
 		hasStepValue(cancellationStep, "if", "${{ cancelled() }}") &&
