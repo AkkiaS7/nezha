@@ -76,9 +76,12 @@ type DatabaseUsage struct {
 	VacuumRecommended bool `json:"vacuum_recommended,omitempty"`
 	// CompactAvailable is always true: it tells clients that this dashboard
 	// has POST /database/compact. Dashboards without it omit the field.
-	CompactAvailable bool   `json:"compact_available,omitempty"`
-	HistoryRows      int64  `json:"history_rows"`
-	HistoryOldestAt  string `json:"history_oldest_at"`
+	CompactAvailable bool  `json:"compact_available,omitempty"`
+	HistoryRows      int64 `json:"history_rows"`
+	// HistoryRowsApproximate is true when counting the rows timed out and
+	// HistoryRows was approximated from the ids.
+	HistoryRowsApproximate bool   `json:"history_rows_approximate,omitempty"`
+	HistoryOldestAt        string `json:"history_oldest_at"`
 	// Estimate is present when retention_days was given and history is available.
 	Estimate *HistoryCleanupEstimate `json:"estimate,omitempty"`
 	Job      HistoryCleanupJob       `json:"job"`
