@@ -229,7 +229,7 @@ func TestMaintenanceSkipsLongVacuumAndRecommendsIt(t *testing.T) {
 
 func TestMaintenanceSkipsVacuumWithoutDiskSpace(t *testing.T) {
 	newMaintenanceTestDB(t, false, 2000, 0.5)
-	diskFreeFunc = func(string) int64 { return 1 }
+	diskFreeFunc = func(string) (int64, error) { return 1, nil }
 	before := stats(t)
 	vacuums := countVacuums(t)
 

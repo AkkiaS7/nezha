@@ -118,7 +118,7 @@ func TestDatabaseCompactionValidatesRequest(t *testing.T) {
 
 func TestDatabaseCompactionSkipsWithoutDiskSpace(t *testing.T) {
 	rows := seedCompactTestDB(t)
-	diskFreeFunc = func(string) int64 { return 1 }
+	diskFreeFunc = func(string) (int64, error) { return 1, nil }
 	before := stats(t)
 
 	_, err := StartDatabaseCompaction(model.HistoryVacuumModeOnline)
@@ -134,7 +134,9 @@ func TestDatabaseCompactionSkipsWithoutDiskSpace(t *testing.T) {
 func TestDatabaseCompactionWithoutHistoryTable(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	require.NoError(t, DB.Migrator().DropTable(&model.ServiceHistory{}))
-	require.False(t, serviceHistoryAvailable())
+	available, err := serviceHistoryAvailable(context.Background())
+	require.NoError(t, err)
+	require.False(t, available)
 	u, err := GetDatabaseUsage(context.Background(), 0)
 	require.NoError(t, err)
 	require.True(t, u.CompactAvailable, "the compaction does not depend on service history")

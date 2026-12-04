@@ -40,9 +40,10 @@ const (
 )
 
 const (
-	// A batch of this size holds SQLite's write lock for some ten
-	// milliseconds on a million-row table, short enough for the report
-	// writers waiting behind it (busy_timeout is 5 s).
+	// A delete looks at the rows of this many consecutive ids. It holds
+	// SQLite's write lock for some ten milliseconds whatever the table size,
+	// short enough for the report writers waiting behind it (busy_timeout
+	// is 5 s).
 	historyCleanupBatchSize = 5000
 	historyEstimateTimeout  = 3 * time.Second
 )
@@ -51,16 +52,11 @@ const (
 // writers take the lock. Tests shorten it.
 var historyCleanupPause = 50 * time.Millisecond
 
-// diskFreeFunc returns the free space of the file system holding dir, or 0
-// when it cannot be determined (callers then do not check). It shares the
-// implementation of the backup size checks; tests replace it.
-var diskFreeFunc = func(dir string) int64 {
-	free, err := backup.DiskFree(dir)
-	if err != nil {
-		return 0
-	}
-	return free
-}
+// diskFreeFunc returns the free space of the file system holding dir. When
+// it fails, the space is unknown and callers do not check it; a full disk
+// is a measured 0, not an unknown. It shares the implementation of the
+// backup size checks; tests replace it.
+var diskFreeFunc = backup.DiskFree
 
 // dbMaintenanceMu is held by the operations that rewrite large parts of the
 // database: the history cleanup, the SQLite maintenance (PerformMaintenance) and applying a
@@ -165,7 +161,11 @@ func SetAutoHistoryRetentionDays(days int) (int, error) {
 	if !ValidAutoHistoryRetentionDays(days) {
 		return 0, ErrInvalidAutoRetentionDays
 	}
-	if !serviceHistoryAvailable() {
+	available, err := serviceHistoryAvailable(context.Background())
+	if err != nil {
+		return 0, err
+	}
+	if !available {
 		return 0, ErrServiceHistoryUnavailable
 	}
 	if Conf == nil || Conf.Config == nil {
@@ -193,8 +193,19 @@ func RegisterAutoHistoryCleanupCron() error {
 	return err
 }
 
-func serviceHistoryAvailable() bool {
-	return DB != nil && !TSDBEnabled() && DB.Migrator().HasTable(&model.ServiceHistory{})
+// serviceHistoryAvailable reports whether service history is kept in the
+// SQLite database. Unlike Migrator().HasTable, a failed lookup (a locked
+// database) is an error, not a missing table.
+func serviceHistoryAvailable(ctx context.Context) (bool, error) {
+	if DB == nil || TSDBEnabled() {
+		return false, nil
+	}
+	var n int64
+	err := DB.WithContext(ctx).Raw("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'service_histories'").Row().Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 type dbFileStats struct {
@@ -248,11 +259,17 @@ func readDBFileStats(ctx context.Context) (dbFileStats, error) {
 	return s, nil
 }
 
-func (s dbFileStats) diskFree() int64 {
+// diskFree returns the free space next to the database and whether it is
+// known.
+func (s dbFileStats) diskFree() (int64, bool) {
 	if s.path == "" {
-		return 0
+		return 0, false
 	}
-	return diskFreeFunc(filepath.Dir(s.path))
+	free, err := diskFreeFunc(filepath.Dir(s.path))
+	if err != nil {
+		return 0, false
+	}
+	return free, true
 }
 
 func formatJobTime(t time.Time) string {
@@ -270,11 +287,12 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 	if err != nil {
 		return nil, err
 	}
+	diskFree, _ := st.diskFree()
 	incremental := st.autoVacuum == autoVacuumIncremental
 	u := &model.DatabaseUsage{
 		DBSize:           st.size(),
 		FreePagesSize:    st.freeSize(),
-		DiskFree:         st.diskFree(),
+		DiskFree:         diskFree,
 		RestartAvailable: restartAvailable(st.path),
 		// Computed from the current state, as the maintenance decides, so
 		// it clears once a compaction turns the database incremental.
@@ -284,12 +302,17 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 		AutoRetentionDays: autoHistoryRetentionDays(),
 		Job:               currentHistoryJob(),
 	}
-	if !serviceHistoryAvailable() {
+	available, err := serviceHistoryAvailable(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !available {
 		return u, nil
 	}
 	u.HistoryAvailable = true
 	db := DB.WithContext(ctx)
-	if err := db.Model(&model.ServiceHistory{}).Count(&u.HistoryRows).Error; err != nil {
+	u.HistoryRows, u.HistoryRowsApproximate, err = countHistoryRows(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var oldest sql.NullTime
@@ -309,6 +332,75 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 		u.Estimate = e
 	}
 	return u, nil
+}
+
+// historyCountTTL is how long a row count is reused. The usage is polled
+// while a job runs, and counting a large table on a cold cache takes
+// seconds, during which the read holds off the writers.
+const historyCountTTL = 30 * time.Second
+
+// historyCountTimeout bounds the exact row count, historySpanTimeout the
+// id seeks that approximate it. Tests shorten them.
+var (
+	historyCountTimeout = historyEstimateTimeout
+	historySpanTimeout  = historyEstimateTimeout
+)
+
+var (
+	historyCountMu sync.Mutex
+	historyCount   struct {
+		rows        int64
+		approximate bool
+		at          time.Time
+	}
+)
+
+// forgetHistoryCount drops the cached row count; a finished job changed it.
+func forgetHistoryCount() {
+	historyCountMu.Lock()
+	historyCount.at = time.Time{}
+	historyCountMu.Unlock()
+}
+
+// The id bounds are separate scalar subqueries: SQLite answers a lone
+// MIN(id) or MAX(id) with one rowid seek, but MIN and MAX in the same SELECT
+// (or an expression over them) scan the whole table.
+const (
+	historyIDSpanQuery   = "SELECT (SELECT MAX(id) FROM service_histories) - (SELECT MIN(id) FROM service_histories) + 1"
+	historyIDBoundsQuery = "SELECT (SELECT MIN(id) FROM service_histories), (SELECT MAX(id) FROM service_histories)"
+)
+
+// countHistoryRows counts the service history rows within
+// historyEstimateTimeout and otherwise approximates the count from the ids
+// (exact when no row was deleted in between). The result is reused for
+// historyCountTTL.
+func countHistoryRows(ctx context.Context) (int64, bool, error) {
+	historyCountMu.Lock()
+	defer historyCountMu.Unlock()
+	if !historyCount.at.IsZero() && time.Since(historyCount.at) < historyCountTTL {
+		return historyCount.rows, historyCount.approximate, nil
+	}
+	var rows int64
+	approximate := false
+	countCtx, cancel := context.WithTimeout(ctx, historyCountTimeout)
+	err := DB.WithContext(countCtx).Model(&model.ServiceHistory{}).Count(&rows).Error
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		log.Printf("NEZHA>> service history usage: exact count failed, approximating: %v", err)
+		var span sql.NullInt64
+		spanCtx, cancel := context.WithTimeout(ctx, historySpanTimeout)
+		err := DB.WithContext(spanCtx).Raw(historyIDSpanQuery).Row().Scan(&span)
+		cancel()
+		if err != nil {
+			return 0, false, err
+		}
+		rows, approximate = span.Int64, true
+	}
+	historyCount.rows, historyCount.approximate, historyCount.at = rows, approximate, time.Now()
+	return rows, approximate, nil
 }
 
 // estimateHistoryCleanup counts the rows a cleanup would delete and scales
@@ -387,6 +479,9 @@ func setHistoryJob(job model.HistoryCleanupJob) {
 	historyJobMu.Lock()
 	historyJob = job
 	historyJobMu.Unlock()
+	if job.State == model.HistoryCleanupSucceeded || job.State == model.HistoryCleanupFailed {
+		forgetHistoryCount()
+	}
 }
 
 // StartHistoryCleanup starts deleting service history older than
@@ -402,7 +497,23 @@ func StartHistoryCleanup(retentionDays int, vacuumMode string) (model.HistoryCle
 	default:
 		return model.HistoryCleanupJob{}, ErrInvalidVacuumMode
 	}
-	if !serviceHistoryAvailable() {
+	// Take the lock before reading the database: during a VACUUM the reads
+	// below would wait for SQLite's busy timeout and then fail, and the
+	// caller must learn that the database is busy instead.
+	if !dbMaintenanceMu.TryLock() {
+		return model.HistoryCleanupJob{}, ErrDatabaseBusy
+	}
+	locked := true
+	defer func() {
+		if locked {
+			dbMaintenanceMu.Unlock()
+		}
+	}()
+	available, err := serviceHistoryAvailable(context.Background())
+	if err != nil {
+		return model.HistoryCleanupJob{}, err
+	}
+	if !available {
 		return model.HistoryCleanupJob{}, ErrServiceHistoryUnavailable
 	}
 	st, err := readDBFileStats(context.Background())
@@ -413,14 +524,10 @@ func StartHistoryCleanup(retentionDays int, vacuumMode string) (model.HistoryCle
 	if vacuumMode == model.HistoryVacuumModeRestart && !restartAvailable(dbPath) {
 		return model.HistoryCleanupJob{}, ErrRestartUnavailable
 	}
-	if !dbMaintenanceMu.TryLock() {
-		return model.HistoryCleanupJob{}, ErrDatabaseBusy
-	}
 	if vacuumMode == model.HistoryVacuumModeRestart {
 		// Checked under the lock, from statistics read after any job that
 		// ran in between, and before anything is deleted.
 		if err := checkRestartVacuumSpace(context.Background(), retentionDays); err != nil {
-			dbMaintenanceMu.Unlock()
 			return model.HistoryCleanupJob{}, err
 		}
 	}
@@ -441,6 +548,7 @@ func StartHistoryCleanup(retentionDays int, vacuumMode string) (model.HistoryCle
 		_ = os.Remove(vacuumMarkerPath(dbPath, vacuumResultFile))
 	}
 	setHistoryJob(job)
+	locked = false // the worker owns the lock now
 	go func() {
 		if !runHistoryCleanup(job, dbPath) {
 			dbMaintenanceMu.Unlock()
@@ -463,25 +571,26 @@ func restartVacuumRequiredSize(st dbFileStats, e *model.HistoryCleanupEstimate) 
 // disk is known to lack the space the full VACUUM on restart needs after a
 // cleanup with retentionDays, so the cleanup is refused before it deletes
 // history. It also checks SQLite's temporary directory for the compacted
-// copy, as the compaction on start does. An unknown free space (0) is not
-// checked.
+// copy, as the compaction on start does. A free space that cannot be
+// determined is not checked; a full disk (0 free) refuses.
 func checkRestartVacuumSpace(ctx context.Context, retentionDays int) error {
 	st, err := readDBFileStats(ctx)
 	if err != nil {
 		return err
 	}
-	var total int64
-	if err := DB.WithContext(ctx).Model(&model.ServiceHistory{}).Count(&total).Error; err != nil {
+	// The bounded, cached count of the usage, not a count of its own.
+	total, _, err := countHistoryRows(ctx)
+	if err != nil {
 		return err
 	}
 	e, err := estimateHistoryCleanup(ctx, retentionDays, st, total)
 	if err != nil {
 		return err
 	}
-	if free := st.diskFree(); free > 0 && free < restartVacuumRequiredSize(st, e) {
+	if free, ok := st.diskFree(); ok && free < restartVacuumRequiredSize(st, e) {
 		return ErrRestartVacuumInsufficientDisk
 	}
-	if free := diskFreeFunc(os.TempDir()); free > 0 && free < e.SizeAfter {
+	if free, err := diskFreeFunc(os.TempDir()); err == nil && free < e.SizeAfter {
 		return ErrRestartVacuumInsufficientDisk
 	}
 	return nil
@@ -503,31 +612,61 @@ func failMaintenanceJob(job model.HistoryCleanupJob, err error) {
 	setHistoryJob(job)
 }
 
-// deleteHistoryBatches deletes service history matching historyCleanupSteps in
-// short batches. If shouldStop returns true between batches, it stops early and
-// reports stopped=true.
-func deleteHistoryBatches(job *model.HistoryCleanupJob, shouldStop func() bool) (stopped bool, err error) {
-	for _, step := range historyCleanupSteps(time.Now(), job.RetentionDays) {
-		query := "DELETE FROM service_histories WHERE id IN (SELECT id FROM service_histories WHERE " + step.cond + " LIMIT ?)"
-		args := append(step.args, historyCleanupBatchSize)
-		for {
-			if shouldStop != nil && shouldStop() {
-				return true, nil
-			}
-			res := DB.Exec(query, args...)
-			if res.Error != nil {
-				return false, res.Error
-			}
-			if res.RowsAffected == 0 {
-				break
-			}
-			job.DeletedRows += res.RowsAffected
-			setHistoryJob(*job)
-			if shouldStop != nil && shouldStop() {
-				return true, nil
-			}
-			time.Sleep(historyCleanupPause)
+// historyWindowDelete deletes the rows of an id window that match the
+// cleanup condition. The id range is a seek on the rowid, so the delete reads
+// at most historyCleanupBatchSize rows however many rows the condition skips
+// (the summaries kept longer, every row in the search for orphans) and
+// however the indexes look.
+const historyWindowDelete = "DELETE FROM service_histories WHERE id >= ? AND id < ? AND (%s)"
+
+// deleteHistoryWindows runs the steps in one pass over the ids, from the
+// lowest to the highest id at the start (later rows are newer than any
+// cutoff), one short write transaction per window, with a pause in between
+// for the other writers. progress receives the rows each window deleted.
+func deleteHistoryWindows(ctx context.Context, steps []historyCleanupStep, progress func(int64)) error {
+	_, err := deleteHistoryWindowsUntil(ctx, steps, progress, nil)
+	return err
+}
+
+// historyWindowStarted is called with the first id of every delete window.
+// Tests replace it to see the walk.
+var historyWindowStarted = func(int64) {}
+
+// deleteHistoryWindowsUntil is deleteHistoryWindows that also asks stop
+// (when not nil) before every window and returns stopped=true when it says
+// so. The automatic cleanup stops this way when its retention changes.
+func deleteHistoryWindowsUntil(ctx context.Context, steps []historyCleanupStep, progress func(int64), stop func() bool) (stopped bool, err error) {
+	cond, condArgs := historyCleanupCondition(steps)
+	query := fmt.Sprintf(historyWindowDelete, cond)
+	db := DB.WithContext(ctx)
+	var lo, last sql.NullInt64
+	if err := db.Raw(historyIDBoundsQuery).Row().Scan(&lo, &last); err != nil {
+		return false, err
+	}
+	for lo.Valid && lo.Int64 <= last.Int64 {
+		if stop != nil && stop() {
+			return true, nil
 		}
+		historyWindowStarted(lo.Int64)
+		hi := lo.Int64 + historyCleanupBatchSize
+		res := db.Exec(query, append([]any{lo.Int64, hi}, condArgs...)...)
+		if res.Error != nil {
+			return false, res.Error
+		}
+		pause := historyCleanupPause
+		if res.RowsAffected > 0 {
+			progress(res.RowsAffected)
+		} else {
+			// Nothing was written; let the writers in, but do not
+			// wait as long.
+			pause /= 10
+		}
+		// Skip the ids no row has (deleted earlier, or a jump in the
+		// sequence) without stepping through them.
+		if err := db.Raw("SELECT MIN(id) FROM service_histories WHERE id >= ?", hi).Row().Scan(&lo); err != nil {
+			return false, err
+		}
+		time.Sleep(pause)
 	}
 	return false, nil
 }
@@ -542,7 +681,10 @@ func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 		fail(err)
 		return false
 	}
-	if _, err := deleteHistoryBatches(&job, nil); err != nil {
+	if err := deleteHistoryWindows(ctx, historyCleanupSteps(time.Now(), job.RetentionDays), func(n int64) {
+		job.DeletedRows += n
+		setHistoryJob(job)
+	}); err != nil {
 		fail(err)
 		return false
 	}
@@ -556,21 +698,30 @@ func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 // It does not run VACUUM or maintainSQLite: freed pages are reused by new
 // writes and reclaimed by periodic maintenance.
 func RunAutoHistoryCleanup() {
-	days := autoHistoryRetentionDays()
-	if days == 0 || !serviceHistoryAvailable() {
+	if autoHistoryRetentionDays() == 0 {
 		return
 	}
+	// Take the lock before reading the database, as the manual cleanup does:
+	// during a VACUUM the reads would wait and then fail.
 	if !dbMaintenanceMu.TryLock() {
 		log.Println("NEZHA>> automatic service history cleanup skipped: another database cleanup or maintenance is in progress")
 		return
 	}
 	defer dbMaintenanceMu.Unlock()
 
-	days = autoHistoryRetentionDays()
-	if days == 0 || !serviceHistoryAvailable() {
+	days := autoHistoryRetentionDays()
+	if days == 0 {
 		return
 	}
 	ctx := context.Background()
+	available, err := serviceHistoryAvailable(ctx)
+	if err != nil {
+		log.Printf("NEZHA>> automatic service history cleanup skipped: %v", err)
+		return
+	}
+	if !available {
+		return
+	}
 	job := model.HistoryCleanupJob{
 		State:         model.HistoryCleanupDeleting,
 		Trigger:       model.HistoryCleanupTriggerAuto,
@@ -589,7 +740,10 @@ func RunAutoHistoryCleanup() {
 		_ = os.Remove(vacuumMarkerPath(before.path, vacuumResultFile))
 	}
 	setHistoryJob(job)
-	stopped, err := deleteHistoryBatches(&job, func() bool {
+	stopped, err := deleteHistoryWindowsUntil(ctx, historyCleanupSteps(time.Now(), days), func(n int64) {
+		job.DeletedRows += n
+		setHistoryJob(job)
+	}, func() bool {
 		return autoHistoryRetentionDays() != days
 	})
 	if err != nil {
@@ -674,22 +828,20 @@ func StartDatabaseCompaction(vacuumMode string) (model.HistoryCleanupJob, error)
 	if DB == nil {
 		return model.HistoryCleanupJob{}, errors.New("the database is not open")
 	}
+	// As in StartHistoryCleanup, take the lock before reading the
+	// database, so a request during a VACUUM learns that it is busy.
+	if !dbMaintenanceMu.TryLock() {
+		return model.HistoryCleanupJob{}, ErrDatabaseBusy
+	}
 	st, err := readDBFileStats(context.Background())
 	if err != nil {
+		dbMaintenanceMu.Unlock()
 		return model.HistoryCleanupJob{}, err
 	}
 	dbPath := st.path
 	if vacuumMode == model.HistoryVacuumModeRestart && !restartAvailable(dbPath) {
-		return model.HistoryCleanupJob{}, ErrRestartUnavailable
-	}
-	if !dbMaintenanceMu.TryLock() {
-		return model.HistoryCleanupJob{}, ErrDatabaseBusy
-	}
-	// The statistics were read before the lock; a job that ran in between
-	// may have changed them.
-	if st, err = readDBFileStats(context.Background()); err != nil {
 		dbMaintenanceMu.Unlock()
-		return model.HistoryCleanupJob{}, err
+		return model.HistoryCleanupJob{}, ErrRestartUnavailable
 	}
 	state := model.HistoryCleanupVacuuming
 	if vacuumMode == model.HistoryVacuumModeRestart {
@@ -717,13 +869,13 @@ func StartDatabaseCompaction(vacuumMode string) (model.HistoryCleanupJob, error)
 
 // vacuumHasSpace reports whether VACUUM can run: it writes the compacted copy
 // (the used pages) to SQLite's temporary directory, and the rollback journal
-// next to the database can grow to the size of the database. An unknown free
-// space (0) is not checked.
+// next to the database can grow to the size of the database. A free space
+// that cannot be determined is not checked; a full disk (0 free) fails.
 func vacuumHasSpace(st dbFileStats) bool {
-	if free := st.diskFree(); free > 0 && free < st.size()+st.usedSize() {
+	if free, ok := st.diskFree(); ok && free < st.size()+st.usedSize() {
 		return false
 	}
-	if free := diskFreeFunc(os.TempDir()); free > 0 && free < st.usedSize() {
+	if free, err := diskFreeFunc(os.TempDir()); err == nil && free < st.usedSize() {
 		return false
 	}
 	return true
