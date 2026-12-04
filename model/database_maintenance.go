@@ -78,7 +78,8 @@ type DatabaseUsage struct {
 	// FreePagesSize is the space VACUUM can give back right now.
 	FreePagesSize int64 `json:"free_pages_size"`
 	// DiskFree is the free space of the file system holding the database,
-	// 0 when it cannot be determined.
+	// 0 when it cannot be determined (the checks then do not use it) or
+	// when the file system is full (the checks refuse to compact).
 	DiskFree int64 `json:"disk_free"`
 	// HistoryAvailable is false when service history is not kept in SQLite
 	// (TSDB enabled); the cleanup is unavailable then.
@@ -103,9 +104,12 @@ type DatabaseUsage struct {
 	// AutoRetentionDays is the configured daily automatic service history
 	// cleanup retention in days (0 means disabled). Always serialized so
 	// clients can distinguish dashboards that support this setting.
-	AutoRetentionDays int    `json:"auto_retention_days"`
-	HistoryRows       int64  `json:"history_rows"`
-	HistoryOldestAt   string `json:"history_oldest_at"`
+	AutoRetentionDays int   `json:"auto_retention_days"`
+	HistoryRows       int64 `json:"history_rows"`
+	// HistoryRowsApproximate is true when counting the rows timed out and
+	// HistoryRows was approximated from the ids.
+	HistoryRowsApproximate bool   `json:"history_rows_approximate,omitempty"`
+	HistoryOldestAt        string `json:"history_oldest_at"`
 	// Estimate is present when retention_days was given and history is available.
 	Estimate *HistoryCleanupEstimate `json:"estimate,omitempty"`
 	Job      HistoryCleanupJob       `json:"job"`

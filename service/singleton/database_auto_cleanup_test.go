@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 
 	"github.com/nezhahq/nezha/model"
 )
@@ -304,7 +306,7 @@ func TestIncrementalDBEstimateAndOnlineCleanup(t *testing.T) {
 	origRate := vacuumSecondsPerGiB
 	vacuumSecondsPerGiB = 1e6
 	t.Cleanup(func() { vacuumSecondsPerGiB = origRate })
-	diskFreeFunc = func(string) int64 { return 1 }
+	diskFreeFunc = func(string) (int64, error) { return 1, nil }
 	withRestart(t, true)
 	vacuums := countVacuums(t)
 
@@ -393,7 +395,7 @@ func TestRestartCleanupChecksFullVacuumSpaceBeforeDeleting(t *testing.T) {
 			}
 
 			// One byte short of what the client computes: refused, nothing deleted.
-			diskFreeFunc = func(string) int64 { return required - 1 }
+			diskFreeFunc = func(string) (int64, error) { return required - 1, nil }
 			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
 			require.ErrorIs(t, err, ErrRestartVacuumInsufficientDisk)
 			require.Equal(t, total, historyRowCount(t))
@@ -406,7 +408,7 @@ func TestRestartCleanupChecksFullVacuumSpaceBeforeDeleting(t *testing.T) {
 			dbMaintenanceMu.Unlock()
 
 			// Exactly enough: accepted, deletes and schedules the restart.
-			diskFreeFunc = func(string) int64 { return required }
+			diskFreeFunc = func(string) (int64, error) { return required, nil }
 			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
 			require.NoError(t, err)
 			require.Eventually(t, func() bool { return restarts.Load() == 1 }, 10*time.Second, 5*time.Millisecond)
@@ -422,7 +424,7 @@ func TestRestartCleanupChecksFullVacuumSpaceBeforeDeleting(t *testing.T) {
 			// On an incremental database, online reclamation needs no
 			// extra space and stays available on a nearly full disk.
 			seedHistory(t, time.Now(), 50)
-			diskFreeFunc = func(string) int64 { return 1 }
+			diskFreeFunc = func(string) (int64, error) { return 1, nil }
 			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
 			require.ErrorIs(t, err, ErrRestartVacuumInsufficientDisk)
 			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeOnline)
@@ -433,4 +435,75 @@ func TestRestartCleanupChecksFullVacuumSpaceBeforeDeleting(t *testing.T) {
 			require.Empty(t, job.VacuumSkipped)
 		})
 	}
+}
+
+// The automatic cleanup deletes through the same id windows as the manual
+// one: it starts at the lowest id, jumps over ids no row has, and reaches
+// every row; the windows are bounded by historyCleanupBatchSize ids.
+func TestAutoHistoryCleanupWalksIDWindows(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	f := seedHistory(t, time.Now(), 2*historyCleanupBatchSize+10)
+	orphan := model.ServiceHistory{ID: 1 << 40, ServiceID: 999, ServerID: 1, CreatedAt: time.Now()}
+	require.NoError(t, DB.Create(&orphan).Error)
+	var minID int64
+	require.NoError(t, DB.Raw("SELECT MIN(id) FROM service_histories").Row().Scan(&minID))
+
+	var starts []int64
+	original := historyWindowStarted
+	historyWindowStarted = func(lo int64) { starts = append(starts, lo) }
+	t.Cleanup(func() { historyWindowStarted = original })
+
+	RunAutoHistoryCleanup()
+
+	job := currentHistoryJob()
+	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+	require.Equal(t, model.HistoryCleanupTriggerAuto, job.Trigger)
+	require.Equal(t, int64(f.deleted+1), job.DeletedRows)
+	require.Equal(t, int64(f.kept), historyRowCount(t))
+
+	require.NotEmpty(t, starts)
+	require.Equal(t, minID, starts[0])
+	require.Equal(t, int64(1<<40), starts[len(starts)-1], "the gap is jumped, not walked")
+	for i := 1; i < len(starts); i++ {
+		require.GreaterOrEqual(t, starts[i]-starts[i-1], int64(historyCleanupBatchSize))
+	}
+	require.LessOrEqual(t, len(starts), 5)
+}
+
+// Like the manual cleanup, the automatic one takes the maintenance lock
+// before it reads the database: while a VACUUM holds both, it gives up at
+// once instead of waiting for SQLite's busy timeout.
+func TestAutoHistoryCleanupLocksBeforeReadingTheDatabase(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	f := seedHistory(t, time.Now(), 20)
+	sqlDB, err := DB.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, DB.Exec("PRAGMA busy_timeout = 1000").Error)
+
+	st, err := readDBFileStats(context.Background())
+	require.NoError(t, err)
+	other, err := gorm.Open(sqlite.Open(st.path), &gorm.Config{})
+	require.NoError(t, err)
+	otherDB, err := other.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = otherDB.Close() })
+	conn, err := otherDB.Conn(context.Background())
+	require.NoError(t, err)
+	_, err = conn.ExecContext(context.Background(), "BEGIN EXCLUSIVE")
+	require.NoError(t, err)
+
+	dbMaintenanceMu.Lock()
+	started := time.Now()
+	RunAutoHistoryCleanup()
+	require.Less(t, time.Since(started), 200*time.Millisecond, "skipped without waiting for the database")
+	dbMaintenanceMu.Unlock()
+
+	_, err = conn.ExecContext(context.Background(), "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	require.Equal(t, int64(f.kept+f.deleted), historyRowCount(t))
+	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
 }
