@@ -236,8 +236,8 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 
 // estimateHistoryCleanup counts the rows a cleanup would delete and scales
 // the space they take by their share of the rows; other tables are small next
-// to service history. Measured against cleanup + VACUUM this is within about
-// 10%, slightly high because pages are not full.
+// to service history. The space is scaled by row count, so the actual result
+// may differ.
 func estimateHistoryCleanup(ctx context.Context, days int, st dbFileStats, total int64) (*model.HistoryCleanupEstimate, error) {
 	e := &model.HistoryCleanupEstimate{RetentionDays: days}
 	now := time.Now()
