@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -105,13 +106,34 @@ func setHistoryRetention(c *gin.Context) (*model.HistoryRetentionResponse, error
 	return &model.HistoryRetentionResponse{RetentionDays: days}, nil
 }
 
+// databaseUserErrors are the errors of the database maintenance endpoints
+// that are answered to the client, localized by localizeDatabaseError.
+var databaseUserErrors = []error{
+	singleton.ErrInvalidRetentionDays,
+	singleton.ErrInvalidAutoRetentionDays,
+	singleton.ErrServiceHistoryUnavailable,
+	singleton.ErrInvalidVacuumMode,
+	singleton.ErrInvalidCompactMode,
+	singleton.ErrRestartVacuumInsufficientDisk,
+	singleton.ErrRestartUnavailable,
+	singleton.ErrDatabaseBusy,
+}
+
 // localizeDatabaseError returns the user-facing errors of the database
 // maintenance endpoints through the gettext catalogue. Clients decide what to
 // do from the response data (history_available, job.state), never from these
-// texts.
+// texts. Any other error is an internal failure (config file write, file
+// statistics, SQLite) whose text may name host paths; like updateConfig, it
+// is logged and answered with the generic database error.
 func localizeDatabaseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if !slices.ContainsFunc(databaseUserErrors, func(target error) bool { return errors.Is(err, target) }) {
+		return newGormError("%v", err)
+	}
 	l := singleton.Localizer
-	if err == nil || l == nil {
+	if l == nil {
 		return err
 	}
 	switch {
