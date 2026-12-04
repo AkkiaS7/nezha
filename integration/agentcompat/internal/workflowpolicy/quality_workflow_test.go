@@ -55,7 +55,7 @@ func TestPolicy_NezhaQualityWorkflow(t *testing.T) {
 		"touch ./cmd/dashboard/admin-dist/a",
 		"swag init --pd -d cmd/dashboard -g main.go -o cmd/dashboard/docs",
 	}, "\n"), strings.TrimSpace(ordinaryJob.stepNamed(t, "Generate Swagger docs").Run))
-	require.Equal(t, "go test -mod=readonly -count=1 ./...", ordinaryJob.stepNamed(t, "Unit test").Run)
+	require.Equal(t, "go test -mod=readonly -count=1 -timeout=${{ matrix.os == 'windows-latest' && '20m' || '10m' }} ./...", ordinaryJob.stepNamed(t, "Unit test").Run)
 	require.Equal(t, "go build -v ./cmd/dashboard", ordinaryJob.stepNamed(t, "Build dashboard").Run)
 
 	linuxJob := workflow.Jobs["linux-race-quality"]
