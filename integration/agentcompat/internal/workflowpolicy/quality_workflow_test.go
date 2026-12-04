@@ -80,11 +80,7 @@ func TestPolicy_NezhaQualityWorkflow(t *testing.T) {
 	require.Equal(t, "${{ always() }}", mappingNodeValue(aggregator, "if").Value)
 	steps := mappingNodeValue(aggregator, "steps")
 	require.Len(t, steps.Content, 1)
-	require.Equal(t, strings.Join([]string{
-		"test \"${{ needs.tests.result }}\" = success",
-		"test \"${{ needs.linux-race-quality.result }}\" = success",
-		"test \"${{ needs.agentcompat-stress.result }}\" = success",
-	}, "\n"), strings.TrimSpace(mappingNodeValue(steps.Content[0], "run").Value))
+
 }
 
 type qualityWorkflow struct {

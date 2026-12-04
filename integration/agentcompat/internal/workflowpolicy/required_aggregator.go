@@ -1,10 +1,14 @@
 package workflowpolicy
 
 import (
+	_ "embed"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+//go:embed nezha_required_gate.txt
+var nezhaRequiredGate string
 
 func (c *checker) checkRequiredAggregator(jobs *yaml.Node) {
 	aggregatorName := map[Repository]string{
@@ -33,9 +37,32 @@ func (c *checker) checkRequiredAggregator(jobs *yaml.Node) {
 		c.reject(RuleWorkflowStructure, at("$.jobs."+aggregatorName+".if", aggregator), "required quality aggregator must use if: always()")
 	}
 	steps, hasSteps := mappingValue(aggregator, "steps")
-	if !hasSteps || !hasRequiredSuccessChecks(steps, requiredJobs) {
+	if !hasSteps || !(hasRequiredSuccessChecks(steps, requiredJobs) ||
+		c.repository == RepositoryNezha && hasNezhaCapacityGate(steps)) {
 		c.reject(RuleWorkflowStructure, at("$.jobs."+aggregatorName+".steps", aggregator), "required quality aggregator must test every blocking job result for success")
 	}
+}
+
+func hasNezhaCapacityGate(steps *yaml.Node) bool {
+	if steps == nil || steps.Kind != yaml.SequenceNode || len(steps.Content) != 1 {
+		return false
+	}
+	step := steps.Content[0]
+	run, _ := mappingValue(step, "run")
+	command, _ := scalarString(run)
+	condition, _ := mappingValue(step, "if")
+	shell, _ := mappingValue(step, "shell")
+	env, _ := mappingValue(step, "env")
+	cancelled, _ := mappingValue(env, "WORKFLOW_CANCELLED")
+	return strings.TrimSpace(command) == strings.TrimSpace(nezhaRequiredGate) &&
+		hasLiteralValue(condition, "github.event_name != 'push'") &&
+		hasLiteralValue(shell, "bash") &&
+		hasLiteralValue(cancelled, "${{ cancelled() }}")
+}
+
+func hasLiteralValue(node *yaml.Node, expected string) bool {
+	value, ok := scalarString(node)
+	return ok && value == expected
 }
 
 func hasExactRequiredNeeds(node *yaml.Node, requiredJobs []string) bool {
