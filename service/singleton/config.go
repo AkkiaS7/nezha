@@ -18,10 +18,11 @@ var Conf *ConfigClass
 type ConfigClass struct {
 	*model.Config
 
-	onlineHistoryRetentionMu sync.RWMutex
-	frontendSelectionMu      sync.RWMutex
-	natDomainPolicyMu        sync.RWMutex
-	FrontendStore            *frontend.Store `json:"-"`
+	onlineHistoryRetentionMu  sync.RWMutex
+	serviceHistoryRetentionMu sync.Mutex
+	frontendSelectionMu       sync.RWMutex
+	natDomainPolicyMu         sync.RWMutex
+	FrontendStore             *frontend.Store `json:"-"`
 
 	IgnoredIPNotificationServerIDs map[uint64]bool `json:"ignored_ip_notification_server_ids,omitempty"`
 	Oauth2Providers                []string        `json:"oauth2_providers,omitempty"`
@@ -93,6 +94,20 @@ func (c *ConfigClass) CommitOnlineHistoryRetention(days *int, persist func() err
 	}
 	if err := persist(); err != nil {
 		c.OnlineStatsDays = previous
+		return err
+	}
+	return nil
+}
+
+// CommitAutoHistoryRetention applies an automatic service history retention
+// change with persistence, rolling back the in-memory value on save failure.
+func (c *ConfigClass) CommitAutoHistoryRetention(days int, persist func() error) error {
+	c.serviceHistoryRetentionMu.Lock()
+	defer c.serviceHistoryRetentionMu.Unlock()
+	previous := c.AutoHistoryRetentionDays()
+	c.SetAutoHistoryRetentionDays(days)
+	if err := persist(); err != nil {
+		c.SetAutoHistoryRetentionDays(previous)
 		return err
 	}
 	return nil

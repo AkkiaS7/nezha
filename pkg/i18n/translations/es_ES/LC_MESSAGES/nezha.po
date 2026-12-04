@@ -332,3 +332,8 @@ msgstr "id de usuario no especificado"
 #: cmd/dashboard/controller/database.go:102
 msgid "vacuum mode must be online or restart"
 msgstr "el modo de compactación debe ser online o restart"
+
+#: cmd/dashboard/controller/database.go:121
+#, c-format
+msgid "auto cleanup retention days must be 0 or between %d and %d"
+msgstr "los días de retención de la limpieza automática deben ser 0 o entre %d y %d"

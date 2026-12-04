@@ -1,14 +1,20 @@
 package controller
 
 import (
+	"encoding/json"
 	"io/fs"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 
+	"github.com/nezhahq/nezha/model"
 	"github.com/nezhahq/nezha/pkg/backup"
 	"github.com/nezhahq/nezha/pkg/i18n"
 	"github.com/nezhahq/nezha/service/singleton"
@@ -63,6 +69,79 @@ func TestDatabaseCompactRejectsInvalidBody(t *testing.T) {
 	}
 }
 
+func TestSetHistoryRetentionValidationAndPersistence(t *testing.T) {
+	oldLocalizer, oldDB, oldConf, oldTSDB := singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared
+	t.Cleanup(func() {
+		if singleton.DB != nil && singleton.DB != oldDB {
+			if sqlDB, err := singleton.DB.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		}
+		singleton.Localizer, singleton.DB, singleton.Conf, singleton.TSDBShared = oldLocalizer, oldDB, oldConf, oldTSDB
+	})
+	singleton.Localizer = i18n.NewLocalizer("en_US", "nezha", "translations", i18n.Translations)
+	singleton.TSDBShared = nil
+
+	dir := t.TempDir()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(dir, "sqlite.db")), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Service{}, &model.ServiceHistory{}))
+	singleton.DB = db
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("jwt_secret_key: test\nagent_secret_key: agent\n"), 0o600))
+	cfg := &model.Config{}
+	require.NoError(t, cfg.Read(cfgPath, nil))
+	singleton.Conf = &singleton.ConfigClass{Config: cfg}
+
+	gin.SetMode(gin.TestMode)
+	for _, body := range []string{"", "{", "{}", `{"retention_days":"30"}`} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("PUT", "/api/v1/database/history-retention", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		_, err := setHistoryRetention(c)
+		require.Error(t, err, body)
+	}
+	for _, body := range []string{`{"retention_days":-1}`, `{"retention_days":1}`, `{"retention_days":6}`, `{"retention_days":3651}`} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("PUT", "/api/v1/database/history-retention", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		_, err := setHistoryRetention(c)
+		require.EqualError(t, err, "auto cleanup retention days must be 0 or between 7 and 3650", body)
+	}
+
+	// Enable with 30 days.
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("PUT", "/api/v1/database/history-retention", strings.NewReader(`{"retention_days":30}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	resp, err := setHistoryRetention(c)
+	require.NoError(t, err)
+	require.Equal(t, 30, resp.RetentionDays)
+
+	// Usage reports auto_retention_days: 30.
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/api/v1/database/usage", nil)
+	usage, err := getDatabaseUsage(c)
+	require.NoError(t, err)
+	require.Equal(t, 30, usage.AutoRetentionDays)
+
+	// Disable with 0; JSON must explicitly include "auto_retention_days":0.
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("PUT", "/api/v1/database/history-retention", strings.NewReader(`{"retention_days":0}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	resp, err = setHistoryRetention(c)
+	require.NoError(t, err)
+	require.Zero(t, resp.RetentionDays)
+
+	c, _ = gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/api/v1/database/usage", nil)
+	usage, err = getDatabaseUsage(c)
+	require.NoError(t, err)
+	raw, err := json.Marshal(usage)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"auto_retention_days":0`)
+}
+
 // The database maintenance errors are in the catalogue: English is the
 // msgid, and the Chinese catalogues translate them. The compact invalid-mode
 // message is translated in every catalogue shipped with the dashboard.
@@ -72,6 +151,7 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 
 	singleton.Localizer = i18n.NewLocalizer("en_US", "nezha", "translations", i18n.Translations)
 	require.Equal(t, "retention days must be between 1 and 3650", localizeDatabaseError(singleton.ErrInvalidRetentionDays).Error())
+	require.Equal(t, "auto cleanup retention days must be 0 or between 7 and 3650", localizeDatabaseError(singleton.ErrInvalidAutoRetentionDays).Error())
 	require.Equal(t, singleton.ErrServiceHistoryUnavailable.Error(), localizeDatabaseError(singleton.ErrServiceHistoryUnavailable).Error())
 	require.Equal(t, singleton.ErrDatabaseBusy.Error(), localizeDatabaseError(singleton.ErrDatabaseBusy).Error())
 	require.Equal(t, backup.ErrDatabaseBusy.Error(), localizeBackupError(backup.ErrDatabaseBusy).Error())
@@ -79,23 +159,25 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 	require.Equal(t, "vacuum mode must be online or restart", localizeDatabaseError(singleton.ErrInvalidCompactMode).Error())
 
 	for lang, want := range map[string][]string{
-		"zh_CN": {"保留天数必须在 1 到 3650 之间", "服务监控历史未存储在 SQLite 数据库中", "另一个数据库清理或维护正在进行", "压缩方式必须是 none、online 或 restart", "压缩方式必须是 online 或 restart", "面板无法自动重启，不能使用“重启时压缩”"},
-		"zh_TW": {"保留天數必須介於 1 到 3650 之間", "服務監控歷史未儲存在 SQLite 資料庫中", "另一個資料庫清理或維護作業正在進行", "壓縮方式必須是 none、online 或 restart", "壓縮方式必須是 online 或 restart", "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"},
+		"zh_CN": {"保留天数必须在 1 到 3650 之间", "自动清理保留天数必须为 0 或在 7 到 3650 之间", "服务监控历史未存储在 SQLite 数据库中", "另一个数据库清理或维护正在进行", "压缩方式必须是 none、online 或 restart", "压缩方式必须是 online 或 restart", "面板无法自动重启，不能使用“重启时压缩”"},
+		"zh_TW": {"保留天數必須介於 1 到 3650 之間", "自動清理保留天數必須為 0 或介於 7 到 3650 之間", "服務監控歷史未儲存在 SQLite 資料庫中", "另一個資料庫清理或維護作業正在進行", "壓縮方式必須是 none、online 或 restart", "壓縮方式必須是 online 或 restart", "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"},
 	} {
 		singleton.Localizer = i18n.NewLocalizer(lang, "nezha", "translations", i18n.Translations)
 		require.Equal(t, want[0], localizeDatabaseError(singleton.ErrInvalidRetentionDays).Error(), lang)
-		require.Equal(t, want[1], localizeDatabaseError(singleton.ErrServiceHistoryUnavailable).Error(), lang)
-		require.Equal(t, want[2], localizeDatabaseError(singleton.ErrDatabaseBusy).Error(), lang)
-		require.Equal(t, want[2], localizeBackupError(backup.ErrDatabaseBusy).Error(), lang)
-		require.Equal(t, want[3], localizeDatabaseError(singleton.ErrInvalidVacuumMode).Error(), lang)
-		require.Equal(t, want[4], localizeDatabaseError(singleton.ErrInvalidCompactMode).Error(), lang)
-		require.Equal(t, want[5], localizeDatabaseError(singleton.ErrRestartUnavailable).Error(), lang)
+		require.Equal(t, want[1], localizeDatabaseError(singleton.ErrInvalidAutoRetentionDays).Error(), lang)
+		require.Equal(t, want[2], localizeDatabaseError(singleton.ErrServiceHistoryUnavailable).Error(), lang)
+		require.Equal(t, want[3], localizeDatabaseError(singleton.ErrDatabaseBusy).Error(), lang)
+		require.Equal(t, want[3], localizeBackupError(backup.ErrDatabaseBusy).Error(), lang)
+		require.Equal(t, want[4], localizeDatabaseError(singleton.ErrInvalidVacuumMode).Error(), lang)
+		require.Equal(t, want[5], localizeDatabaseError(singleton.ErrInvalidCompactMode).Error(), lang)
+		require.Equal(t, want[6], localizeDatabaseError(singleton.ErrRestartUnavailable).Error(), lang)
 	}
 
 	entries, err := fs.ReadDir(i18n.Translations, "translations")
 	require.NoError(t, err)
 	require.NotEmpty(t, entries)
 	const enCompactMsg = "vacuum mode must be online or restart"
+	const enAutoRetentionMsg = "auto cleanup retention days must be 0 or between 7 and 3650"
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -110,6 +192,16 @@ func TestDatabaseErrorsAreLocalized(t *testing.T) {
 			require.Equal(t, enCompactMsg, got, lang)
 		} else {
 			require.NotEqual(t, enCompactMsg, got, "locale %s must translate compact invalid mode", lang)
+		}
+
+		gotAuto := localizeDatabaseError(singleton.ErrInvalidAutoRetentionDays).Error()
+		require.Contains(t, gotAuto, "0", lang)
+		require.Contains(t, gotAuto, "7", lang)
+		require.Contains(t, gotAuto, "3650", lang)
+		if lang == "en_US" {
+			require.Equal(t, enAutoRetentionMsg, gotAuto, lang)
+		} else {
+			require.NotEqual(t, enAutoRetentionMsg, gotAuto, "locale %s must translate auto retention invalid days", lang)
 		}
 	}
 }

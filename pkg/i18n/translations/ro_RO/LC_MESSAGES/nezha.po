@@ -315,3 +315,8 @@ msgstr ""
 #: cmd/dashboard/controller/database.go:102
 msgid "vacuum mode must be online or restart"
 msgstr "modul de compactare trebuie să fie online sau restart"
+
+#: cmd/dashboard/controller/database.go:121
+#, c-format
+msgid "auto cleanup retention days must be 0 or between %d and %d"
+msgstr "zilele de păstrare pentru curățarea automată trebuie să fie 0 sau între %d și %d"
