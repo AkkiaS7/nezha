@@ -2,6 +2,7 @@ package singleton
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -197,6 +198,58 @@ func TestSetAutoHistoryRetentionDaysPersistsAndValidates(t *testing.T) {
 	require.Zero(t, reloaded.AutoHistoryRetentionDays())
 }
 
+// A retention change is only visible to the automatic cleanup after it has
+// been saved: while the save blocks, and after it fails, a scheduled run keeps
+// the previous (disabled) policy and deletes nothing.
+func TestAutoHistoryCleanupIgnoresUnsavedRetention(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	cfgPath := setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\n")
+	f := seedHistory(t, time.Now(), 50)
+	total := int64(f.kept + f.deleted)
+	require.Positive(t, f.deleted)
+
+	saving := make(chan struct{})
+	release := make(chan struct{})
+	saveErr := errors.New("disk full")
+	commitErr := make(chan error, 1)
+	go func() {
+		commitErr <- Conf.CommitAutoHistoryRetention(7, func() error {
+			close(saving)
+			<-release
+			return saveErr
+		})
+	}()
+	<-saving
+
+	// The scheduled run fires while the save is still in progress.
+	require.Zero(t, Conf.AutoHistoryRetentionDays())
+	RunAutoHistoryCleanup()
+	require.Equal(t, total, historyRowCount(t))
+	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	u, err := GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Zero(t, u.AutoRetentionDays)
+
+	close(release)
+	require.ErrorIs(t, <-commitErr, saveErr)
+
+	// After the failed save the policy stays disabled, and a later save
+	// (of another setting) does not persist the rejected value.
+	require.Zero(t, Conf.AutoHistoryRetentionDays())
+	RunAutoHistoryCleanup()
+	require.Equal(t, total, historyRowCount(t))
+	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	require.NoError(t, Conf.Save())
+	reloaded := &model.Config{}
+	require.NoError(t, reloaded.Read(cfgPath, nil))
+	require.Zero(t, reloaded.AutoHistoryRetentionDays())
+
+	// A successful save publishes the policy to the next run.
+	require.NoError(t, Conf.CommitAutoHistoryRetention(7, Conf.Config.Save))
+	RunAutoHistoryCleanup()
+	require.Equal(t, int64(f.kept), historyRowCount(t))
+}
+
 func TestRegisterAutoHistoryCleanupCron(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	require.NoError(t, DB.AutoMigrate(&model.Cron{}))
@@ -288,4 +341,81 @@ func TestIncrementalDBEstimateAndOnlineCleanup(t *testing.T) {
 	require.Empty(t, compactJob.VacuumSkipped)
 	require.Zero(t, vacuums.Load(), "incremental DB online compaction must not run full VACUUM")
 	require.Zero(t, stats(t).freePages)
+}
+
+// A cleanup that compacts while restarting is refused before it deletes
+// anything when the disk lacks db_size + size_after (what the client computes
+// from GET /database/usage) for the full VACUUM on restart, also on an
+// incremental database whose estimate reports vacuum_required_size 0 for
+// online reclamation. Online reclamation stays available with the same disk.
+func TestRestartCleanupChecksFullVacuumSpaceBeforeDeleting(t *testing.T) {
+	for _, incremental := range []bool{true, false} {
+		name := "full"
+		if incremental {
+			name = "incremental"
+		}
+		t.Run(name, func(t *testing.T) {
+			newHistoryCleanupTestDB(t)
+			if incremental {
+				require.NoError(t, vacuumToIncremental(context.Background()))
+				incrementalVacuumPause = 0
+				t.Cleanup(func() { incrementalVacuumPause = 50 * time.Millisecond })
+			}
+			f := seedHistory(t, time.Now(), 2*historyCleanupBatchSize+200)
+			total := int64(f.kept + f.deleted)
+			restarts := withRestart(t, true)
+			path := testDBPath(t)
+
+			u, err := GetDatabaseUsage(context.Background(), 7)
+			require.NoError(t, err)
+			require.NotNil(t, u.Estimate)
+			require.Equal(t, incremental, u.IncrementalVacuum)
+			required := u.DBSize + u.Estimate.SizeAfter
+			if incremental {
+				require.Zero(t, u.Estimate.VacuumRequiredSize)
+			} else {
+				require.Equal(t, required, u.Estimate.VacuumRequiredSize)
+			}
+
+			// One byte short of what the client computes: refused, nothing deleted.
+			diskFreeFunc = func(string) int64 { return required - 1 }
+			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
+			require.ErrorIs(t, err, ErrRestartVacuumInsufficientDisk)
+			require.Equal(t, total, historyRowCount(t))
+			require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+			require.Zero(t, restarts.Load())
+			_, err = os.Stat(vacuumMarkerPath(path, vacuumPendingFile))
+			require.ErrorIs(t, err, os.ErrNotExist)
+			// The lock is released.
+			require.True(t, dbMaintenanceMu.TryLock())
+			dbMaintenanceMu.Unlock()
+
+			// Exactly enough: accepted, deletes and schedules the restart.
+			diskFreeFunc = func(string) int64 { return required }
+			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return restarts.Load() == 1 }, 10*time.Second, 5*time.Millisecond)
+			require.Equal(t, int64(f.kept), historyRowCount(t))
+			// Simulate the process exit that releases the lock.
+			dbMaintenanceMu.Unlock()
+			require.NoError(t, os.Remove(vacuumMarkerPath(path, vacuumPendingFile)))
+			setHistoryJob(model.HistoryCleanupJob{State: model.HistoryCleanupIdle})
+
+			if !incremental {
+				return
+			}
+			// On an incremental database, online reclamation needs no
+			// extra space and stays available on a nearly full disk.
+			seedHistory(t, time.Now(), 50)
+			diskFreeFunc = func(string) int64 { return 1 }
+			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeRestart)
+			require.ErrorIs(t, err, ErrRestartVacuumInsufficientDisk)
+			_, err = StartHistoryCleanup(7, model.HistoryVacuumModeOnline)
+			require.NoError(t, err)
+			job := waitHistoryCleanup(t)
+			require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+			require.Positive(t, job.DeletedRows)
+			require.Empty(t, job.VacuumSkipped)
+		})
+	}
 }

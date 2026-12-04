@@ -40,7 +40,7 @@ func getDatabaseUsage(c *gin.Context) (*model.DatabaseUsage, error) {
 // @Summary Clean up service history
 // @Security BearerAuth
 // @Schemes
-// @Description Starts deleting service history older than retention_days in the background (15-minute summaries are kept for at least 30 days), then compacts the database as vacuum_mode says: none, online (incremental_vacuum in short batches when incremental_vacuum is true, otherwise full VACUUM now during which the dashboard does not answer) or restart (the dashboard restarts and compacts before it serves; needs restart_available). Without vacuum_mode, vacuum true means online. Poll GET /database/usage for the job state.
+// @Description Starts deleting service history older than retention_days in the background (15-minute summaries are kept for at least 30 days), then compacts the database as vacuum_mode says: none, online (incremental_vacuum in short batches when incremental_vacuum is true, otherwise full VACUUM now during which the dashboard does not answer) or restart (the dashboard restarts and compacts before it serves; needs restart_available, and is refused before anything is deleted when the disk is known to lack db_size + size_after of free space for the full VACUUM, whether or not incremental_vacuum is true). Without vacuum_mode, vacuum true means online. Poll GET /database/usage for the job state.
 // @Tags admin required
 // @Accept json
 // @param request body model.HistoryCleanupRequest true "Cleanup request"
@@ -125,6 +125,8 @@ func localizeDatabaseError(err error) error {
 		return l.ErrorT("vacuum mode must be none, online or restart")
 	case errors.Is(err, singleton.ErrInvalidCompactMode):
 		return l.ErrorT("vacuum mode must be online or restart")
+	case errors.Is(err, singleton.ErrRestartVacuumInsufficientDisk):
+		return l.ErrorT("not enough free disk space to compact the database while restarting; nothing was deleted")
 	case errors.Is(err, singleton.ErrRestartUnavailable):
 		return l.ErrorT("the dashboard cannot restart itself, so it cannot compact the database while restarting")
 	case errors.Is(err, singleton.ErrDatabaseBusy):

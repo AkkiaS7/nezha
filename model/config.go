@@ -125,10 +125,14 @@ type Config struct {
 	jwtIPChangeAllowed atomic.Bool `koanf:"-" json:"-" yaml:"-"`
 
 	// serviceHistoryRetentionDays mirrors ServiceHistoryRetentionDays for
-	// concurrent reads from GET /database/usage and the running automatic
-	// cleanup goroutine. Keep atomic fields and mutexes outside ConfigDashboard.
-	serviceHistoryRetentionDays atomic.Int64 `koanf:"-" json:"-" yaml:"-"`
-	saveMu                      sync.Mutex   `koanf:"-" json:"-" yaml:"-"`
+	// save(); it may hold a value whose save has not finished yet.
+	// serviceHistoryRetentionEffective is the value already persisted, read
+	// by GET /database/usage and the automatic cleanup, so a failed save
+	// never lets the cleanup act on a policy that was not stored. Keep atomic
+	// fields and mutexes outside ConfigDashboard.
+	serviceHistoryRetentionDays      atomic.Int64 `koanf:"-" json:"-" yaml:"-"`
+	serviceHistoryRetentionEffective atomic.Int64 `koanf:"-" json:"-" yaml:"-"`
+	saveMu                           sync.Mutex   `koanf:"-" json:"-" yaml:"-"`
 
 	// oauth2 配置
 	Oauth2 map[string]*Oauth2Config `koanf:"oauth2" json:"oauth2,omitempty"`
@@ -276,6 +280,7 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 	c.jwtIPChangeAllowed.Store(c.AllowJWTIPChange)
 	c.mcpEnabled.Store(c.EnableMCP)
 	c.serviceHistoryRetentionDays.Store(int64(c.ServiceHistoryRetentionDays))
+	c.serviceHistoryRetentionEffective.Store(int64(c.ServiceHistoryRetentionDays))
 
 	if c.AgentSecretKey == "" {
 		c.AgentSecretKey, err = utils.GenerateRandomString(32)
@@ -313,16 +318,31 @@ func (c *Config) SetJWTIPChangeAllowed(v bool) {
 	c.jwtIPChangeAllowed.Store(v)
 }
 
-// AutoHistoryRetentionDays reports the configured automatic SQLite service
-// history retention in days (0 means disabled).
+// AutoHistoryRetentionDays reports the effective automatic SQLite service
+// history retention in days (0 means disabled): the value loaded from the
+// config file or published after a successful save.
 func (c *Config) AutoHistoryRetentionDays() int {
-	return int(c.serviceHistoryRetentionDays.Load())
+	return int(c.serviceHistoryRetentionEffective.Load())
 }
 
-// SetAutoHistoryRetentionDays updates only the atomic mirror. save()
-// synchronizes the public field for persistence.
+// SetAutoHistoryRetentionDays sets both the value save() persists and the
+// effective value. Callers that must not expose an unsaved value use
+// StageAutoHistoryRetentionDays and PublishAutoHistoryRetentionDays.
 func (c *Config) SetAutoHistoryRetentionDays(days int) {
+	c.StageAutoHistoryRetentionDays(days)
+	c.PublishAutoHistoryRetentionDays(days)
+}
+
+// StageAutoHistoryRetentionDays sets the value the next save() persists
+// without changing AutoHistoryRetentionDays.
+func (c *Config) StageAutoHistoryRetentionDays(days int) {
 	c.serviceHistoryRetentionDays.Store(int64(days))
+}
+
+// PublishAutoHistoryRetentionDays makes days the effective retention,
+// once it has been persisted.
+func (c *Config) PublishAutoHistoryRetentionDays(days int) {
+	c.serviceHistoryRetentionEffective.Store(int64(days))
 }
 
 // Save 保存配置文件
