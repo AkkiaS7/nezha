@@ -79,7 +79,7 @@ func TestPolicy_NezhaQualityWorkflow(t *testing.T) {
 	require.Equal(t, "nezha-quality-required", workflow.Jobs["nezha-quality-required"].Name)
 	require.Equal(t, "${{ always() }}", mappingNodeValue(aggregator, "if").Value)
 	steps := mappingNodeValue(aggregator, "steps")
-	require.Len(t, steps.Content, 1)
+	require.Len(t, steps.Content, 2)
 
 }
 

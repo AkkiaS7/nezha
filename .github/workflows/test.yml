@@ -169,12 +169,9 @@ jobs:
     steps:
       - name: Require all blocking jobs to pass
         # selfhost CI trim: on push the race and stress jobs are skipped on purpose.
-        if: github.event_name != 'push'
+        if: ${{ !cancelled() && github.event_name != 'push' }}
         shell: bash
-        env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
         run: |
-          test "$WORKFLOW_CANCELLED" = false
           test "${{ needs.linux-race-quality.result }}" = success
           test "${{ needs.agentcompat-stress.result }}" = success
 
@@ -201,3 +198,7 @@ jobs:
               ;;
             *) exit 1 ;;
           esac
+      - name: Reject a cancelled workflow
+        if: ${{ cancelled() }}
+        shell: bash
+        run: exit 1

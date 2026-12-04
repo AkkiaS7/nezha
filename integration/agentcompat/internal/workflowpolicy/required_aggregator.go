@@ -44,23 +44,23 @@ func (c *checker) checkRequiredAggregator(jobs *yaml.Node) {
 }
 
 func hasNezhaCapacityGate(steps *yaml.Node) bool {
-	if steps == nil || steps.Kind != yaml.SequenceNode || len(steps.Content) != 1 {
+	if steps == nil || steps.Kind != yaml.SequenceNode || len(steps.Content) != 2 {
 		return false
 	}
 	step := steps.Content[0]
 	run, _ := mappingValue(step, "run")
 	command, _ := scalarString(run)
-	condition, _ := mappingValue(step, "if")
-	shell, _ := mappingValue(step, "shell")
-	env, _ := mappingValue(step, "env")
-	cancelled, _ := mappingValue(env, "WORKFLOW_CANCELLED")
+	cancellationStep := steps.Content[1]
 	return strings.TrimSpace(command) == strings.TrimSpace(nezhaRequiredGate) &&
-		hasLiteralValue(condition, "github.event_name != 'push'") &&
-		hasLiteralValue(shell, "bash") &&
-		hasLiteralValue(cancelled, "${{ cancelled() }}")
+		hasStepValue(step, "if", "${{ !cancelled() && github.event_name != 'push' }}") &&
+		hasStepValue(step, "shell", "bash") &&
+		hasStepValue(cancellationStep, "if", "${{ cancelled() }}") &&
+		hasStepValue(cancellationStep, "shell", "bash") &&
+		hasStepValue(cancellationStep, "run", "exit 1")
 }
 
-func hasLiteralValue(node *yaml.Node, expected string) bool {
+func hasStepValue(step *yaml.Node, key, expected string) bool {
+	node, _ := mappingValue(step, key)
 	value, ok := scalarString(node)
 	return ok && value == expected
 }
