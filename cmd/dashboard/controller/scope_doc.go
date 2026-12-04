@@ -150,4 +150,5 @@
 //	GET    /api/v1/database/usage
 //	POST   /api/v1/database/history-cleanup
 //	POST   /api/v1/database/compact
+//	PUT    /api/v1/database/history-retention
 package controller

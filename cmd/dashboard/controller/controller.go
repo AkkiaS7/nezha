@@ -218,11 +218,13 @@ func routers(r *gin.Engine, frontendDist fs.FS) {
 	auth.POST("/online-user/batch-block", restScopeMiddleware(model.ScopeAdminAll), adminHandler(batchBlockOnlineUser))
 	auth.PATCH("/setting", restScopeMiddleware(model.ScopeAdminAll), adminHandler(updateConfig))
 	auth.POST("/maintenance", restScopeMiddleware(model.ScopeAdminAll), adminHandler(runMaintenance))
-	// Database maintenance deletes history and can restart the dashboard:
+	// Database maintenance deletes history, sets how long it is kept and can
+	// restart the dashboard:
 	// web session only, like the backup routes.
 	auth.GET("/database/usage", patForbidden, adminHandler(getDatabaseUsage))
 	auth.POST("/database/history-cleanup", patForbidden, adminHandler(startHistoryCleanup))
 	auth.POST("/database/compact", patForbidden, adminHandler(startDatabaseCompaction))
+	auth.PUT("/database/history-retention", patForbidden, adminHandler(setHistoryRetention))
 	registerFrontendRoutes(auth)
 	registerBackupRoutes(auth, patForbidden)
 
