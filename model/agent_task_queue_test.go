@@ -350,6 +350,30 @@ func TestAgentTaskQueueFullLogKeepsWindowAcrossReconnects(t *testing.T) {
 	require.Contains(t, logs.snapshot()[1], "server=21 queue=probe depth=16/16, dropped 1 task(s)")
 }
 
+func TestAgentTaskLogStateIsAllocatedOnFirstLogAndForgotten(t *testing.T) {
+	logs := captureAgentTaskLogs(t, 20*time.Millisecond, time.Hour)
+	setAgentTaskQueueCapacitiesForTest(t, AgentTaskQueueConf{ProbeCapacity: MinAgentProbeQueueCapacity})
+	stream := newGatedTaskStream()
+	defer close(stream.release)
+	server := &Server{}
+	server.ID = 31
+	server.SetTaskStream(stream)
+	require.NoError(t, server.QueueTask(&pb.Task{Type: TaskTypeTCPPing}))
+	<-stream.entered
+	for range MinAgentProbeQueueCapacity {
+		require.NoError(t, server.QueueTask(&pb.Task{Type: TaskTypeTCPPing}))
+	}
+	require.False(t, HasAgentTaskLogs(31), "a server with nothing to log must not hold log state")
+
+	require.ErrorIs(t, server.QueueTask(&pb.Task{Type: TaskTypeTCPPing}), ErrTaskQueueFull)
+	require.True(t, HasAgentTaskLogs(31))
+	ForgetAgentTaskLogs(31)
+	require.False(t, HasAgentTaskLogs(31))
+	// The summary scheduled before the server was forgotten is still written.
+	require.Eventually(t, func() bool { return len(logs.snapshot()) == 1 }, time.Second, time.Millisecond)
+	require.Contains(t, logs.snapshot()[0], "server=31 queue=probe depth=16/16, dropped 1 task(s)")
+}
+
 func TestAgentTaskLogMessages(t *testing.T) {
 	command := agentTaskLogMessage(3, agentTaskQueueCommand, agentTaskLogFull, 32, 4, 61*time.Second, nil)
 	require.Equal(t, "NEZHA>> agent task queue full: server=3 queue=command depth=32/32, dropped 4 task(s) in the last 1m1s. Scheduled commands that fire at the same moment exceed the per-agent queue; raise agent_task_queue.command_capacity in config.yaml (or NZ_AGENTTASKQUEUE_COMMANDCAPACITY) and restart the dashboard.", command)

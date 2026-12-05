@@ -159,6 +159,8 @@ func (b *agentTaskLogBucket) take(now time.Time) (int, int, time.Duration, error
 // agentTaskLogState holds the log aggregation of one server. It outlives the
 // task stream, so an agent that reconnects keeps its rate-limit window and a
 // summary still pending for the previous stream is merged into the same line.
+// A server gets one only when it first has something to log, and loses it
+// when the server is deleted (ForgetAgentTaskLogs).
 type agentTaskLogState struct {
 	mu      sync.Mutex
 	buckets [agentTaskQueueKindCount][agentTaskLogKindCount]agentTaskLogBucket
@@ -167,6 +169,24 @@ type agentTaskLogState struct {
 var agentTaskLogStates struct {
 	mu     sync.Mutex
 	server map[uint64]*agentTaskLogState
+}
+
+// ForgetAgentTaskLogs drops the log aggregation of deleted servers. A summary
+// that is already scheduled is still written.
+func ForgetAgentTaskLogs(serverIDs ...uint64) {
+	agentTaskLogStates.mu.Lock()
+	defer agentTaskLogStates.mu.Unlock()
+	for _, id := range serverIDs {
+		delete(agentTaskLogStates.server, id)
+	}
+}
+
+// HasAgentTaskLogs reports whether a server currently holds log aggregation
+// state.
+func HasAgentTaskLogs(serverID uint64) bool {
+	agentTaskLogStates.mu.Lock()
+	defer agentTaskLogStates.mu.Unlock()
+	return agentTaskLogStates.server[serverID] != nil
 }
 
 func agentTaskLogStateFor(serverID uint64) *agentTaskLogState {
@@ -189,7 +209,6 @@ func newTaskStreamHolder(stream pb.NezhaService_RequestTaskServer, serverID uint
 		sendPermit: make(chan struct{}, 1),
 		failed:     make(chan struct{}),
 		serverID:   serverID,
-		logState:   agentTaskLogStateFor(serverID),
 		logf:       agentTaskLogf,
 		logBurst:   agentTaskLogBurstDelay,
 		logEvery:   agentTaskLogInterval,
@@ -377,7 +396,7 @@ func (holder *taskStreamHolder) record(kind agentTaskQueueKind, logKind agentTas
 }
 
 func (holder *taskStreamHolder) recordLocked(kind agentTaskQueueKind, logKind agentTaskLogKind, err error) {
-	state := holder.logState
+	state := agentTaskLogStateFor(holder.serverID)
 	state.mu.Lock()
 	delay, schedule := state.buckets[kind][logKind].record(time.Now(), err, holder.queues[kind].capacity, holder.logBurst, holder.logEvery)
 	state.mu.Unlock()
