@@ -186,7 +186,8 @@ func TestVacuumOnRestartFailureAndDiskFull(t *testing.T) {
 	RunPendingVacuum()
 	job := currentHistoryJob()
 	require.Equal(t, model.HistoryCleanupFailed, job.State)
-	require.Contains(t, job.Error, "injected VACUUM failure")
+	require.NotContains(t, job.Error, "injected VACUUM failure")
+	require.Contains(t, job.Error, "VACUUM failed")
 
 	execVacuum = originalExec
 	diskFreeFunc = func(string) (int64, error) { return 1, nil }

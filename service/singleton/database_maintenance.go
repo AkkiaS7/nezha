@@ -287,12 +287,13 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 	if err != nil {
 		return nil, err
 	}
-	diskFree, _ := st.diskFree()
+	diskFree, diskFreeKnown := st.diskFree()
 	incremental := st.autoVacuum == autoVacuumIncremental
 	u := &model.DatabaseUsage{
 		DBSize:           st.size(),
 		FreePagesSize:    st.freeSize(),
 		DiskFree:         diskFree,
+		DiskFreeKnown:    diskFreeKnown,
 		RestartAvailable: restartAvailable(st.path),
 		// Computed from the current state, as the maintenance decides, so
 		// it clears once a compaction turns the database incremental.
@@ -597,7 +598,7 @@ func checkRestartVacuumSpace(ctx context.Context, retentionDays int) error {
 }
 
 // failMaintenanceJob publishes job as failed with err.
-func failMaintenanceJob(job model.HistoryCleanupJob, err error) {
+func failMaintenanceJob(job model.HistoryCleanupJob, step string, err error) {
 	switch {
 	case job.CompactOnly:
 		log.Printf("NEZHA>> database compaction failed: %v", err)
@@ -607,7 +608,7 @@ func failMaintenanceJob(job model.HistoryCleanupJob, err error) {
 		log.Printf("NEZHA>> service history cleanup failed after deleting %d rows: %v", job.DeletedRows, err)
 	}
 	job.State = model.HistoryCleanupFailed
-	job.Error = err.Error()
+	job.Error = historyJobError(job.DeletedRows, step)
 	job.FinishedAt = formatJobTime(time.Now())
 	setHistoryJob(job)
 }
@@ -675,17 +676,17 @@ func deleteHistoryWindowsUntil(ctx context.Context, steps []historyCleanupStep, 
 // dbMaintenanceMu: a job that restarts the dashboard holds it until exit.
 func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 	ctx := context.Background()
-	fail := func(err error) { failMaintenanceJob(job, err) }
+	fail := func(step string, err error) { failMaintenanceJob(job, step, err) }
 	before, err := readDBFileStats(ctx)
 	if err != nil {
-		fail(err)
+		fail("reading the database statistics failed", err)
 		return false
 	}
 	if err := deleteHistoryWindows(ctx, historyCleanupSteps(time.Now(), job.RetentionDays), func(n int64) {
 		job.DeletedRows += n
 		setHistoryJob(job)
 	}); err != nil {
-		fail(err)
+		fail("deleting the rows failed", err)
 		return false
 	}
 	return compactAfterJob(ctx, job, dbPath, before)
@@ -733,7 +734,7 @@ func RunAutoHistoryCleanup() {
 	}
 	before, err := readDBFileStats(ctx)
 	if err != nil {
-		failMaintenanceJob(job, err)
+		failMaintenanceJob(job, "reading the database statistics failed", err)
 		return
 	}
 	if before.path != "" {
@@ -747,7 +748,7 @@ func RunAutoHistoryCleanup() {
 		return autoHistoryRetentionDays() != days
 	})
 	if err != nil {
-		failMaintenanceJob(job, err)
+		failMaintenanceJob(job, "deleting the rows failed", err)
 		return
 	}
 	job.State = model.HistoryCleanupSucceeded
@@ -764,15 +765,17 @@ func RunAutoHistoryCleanup() {
 // deletes of a cleanup or for a compaction alone, and reports whether the
 // job keeps dbMaintenanceMu (a compaction while restarting).
 func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath string, before dbFileStats) bool {
-	fail := func(err error) {
-		if job.DeletedRows > 0 {
-			err = fmt.Errorf("deleted %d rows, but %w", job.DeletedRows, err)
-		}
-		failMaintenanceJob(job, err)
+	fail := func(step string, err error) { failMaintenanceJob(job, step, err) }
+	if job.CompactOnly && job.VacuumMode == model.HistoryVacuumModeRestart && !vacuumHasSpace(before) {
+		job.VacuumSkipped = model.HistoryVacuumInsufficientDisk
+		job.State = model.HistoryCleanupSucceeded
+		job.FinishedAt = formatJobTime(time.Now())
+		setHistoryJob(job)
+		return false
 	}
 	if job.VacuumMode == model.HistoryVacuumModeRestart {
 		if err := requestVacuumOnRestart(job, dbPath, before.size()); err != nil {
-			fail(fmt.Errorf("the compaction could not be scheduled: %w", err))
+			fail("the compaction could not be scheduled", err)
 			return false
 		}
 		return true
@@ -781,14 +784,14 @@ func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath st
 	if job.VacuumMode == model.HistoryVacuumModeOnline {
 		st, err := readDBFileStats(ctx)
 		if err != nil {
-			fail(err)
+			fail("reading the database statistics failed", err)
 			return false
 		}
 		if st.autoVacuum == autoVacuumIncremental {
 			job.State = model.HistoryCleanupVacuuming
 			setHistoryJob(job)
 			if _, err := runIncrementalVacuum(ctx); err != nil {
-				fail(fmt.Errorf("incremental vacuum failed: %w", err))
+				fail("incremental vacuum failed", err)
 				return false
 			}
 		} else if !vacuumHasSpace(st) {
@@ -797,7 +800,7 @@ func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath st
 			job.State = model.HistoryCleanupVacuuming
 			setHistoryJob(job)
 			if err := execVacuum(ctx); err != nil {
-				fail(fmt.Errorf("VACUUM failed: %w", err))
+				fail("VACUUM failed", err)
 				return false
 			}
 		}
@@ -865,6 +868,13 @@ func StartDatabaseCompaction(vacuumMode string) (model.HistoryCleanupJob, error)
 		}
 	}()
 	return job, nil
+}
+
+func historyJobError(deletedRows int64, step string) string {
+	if deletedRows == 0 {
+		return step + "; see the dashboard log for details"
+	}
+	return fmt.Sprintf("deleted %d rows, but %s; see the dashboard log for details", deletedRows, step)
 }
 
 // vacuumHasSpace reports whether VACUUM can run: it writes the compacted copy
