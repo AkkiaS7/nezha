@@ -7,11 +7,10 @@ msgid ""
 msgstr ""
 "Project-Id-Version: \n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-27 21:03+0000\n"
+"POT-Creation-Date: 2026-12-03 13:17+0000\n"
 "PO-Revision-Date: 2025-01-31 07:10+0000\n"
 "Last-Translator: UUBulb <uub@kuzu.uk>\n"
-"Language-Team: Chinese (Traditional Han script) <https://hosted.weblate.org/"
-"projects/nezha/nezha-dashboard/zh_Hant/>\n"
+"Language-Team: Chinese (Traditional Han script) <https://hosted.weblate.org/projects/nezha/nezha-dashboard/zh_Hant/>\n"
 "Language: zh_TW\n"
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -30,8 +29,8 @@ msgstr "告警 ID %d 不存在"
 #: cmd/dashboard/controller/alertrule.go:201
 #: cmd/dashboard/controller/alertrule.go:237
 #: cmd/dashboard/controller/alertrule.go:240
-#: cmd/dashboard/controller/controller.go:297
-#: cmd/dashboard/controller/controller.go:364
+#: cmd/dashboard/controller/controller.go:299
+#: cmd/dashboard/controller/controller.go:366
 #: cmd/dashboard/controller/cron.go:50 cmd/dashboard/controller/cron.go:66
 #: cmd/dashboard/controller/cron.go:136 cmd/dashboard/controller/cron.go:156
 #: cmd/dashboard/controller/cron.go:165 cmd/dashboard/controller/cron.go:243
@@ -59,7 +58,8 @@ msgstr "告警 ID %d 不存在"
 #: cmd/dashboard/controller/permissions.go:554
 #: cmd/dashboard/controller/permissions.go:562
 #: cmd/dashboard/controller/server.go:76 cmd/dashboard/controller/server.go:86
-#: cmd/dashboard/controller/server.go:89 cmd/dashboard/controller/server.go:153
+#: cmd/dashboard/controller/server.go:89
+#: cmd/dashboard/controller/server.go:153
 #: cmd/dashboard/controller/server.go:159
 #: cmd/dashboard/controller/server.go:190
 #: cmd/dashboard/controller/server.go:295
@@ -206,143 +206,148 @@ msgid "the dashboard is restarting to apply a restore"
 msgstr "面板正在重新啟動以完成還原"
 
 #: cmd/dashboard/controller/backup.go:112
+#: cmd/dashboard/controller/database.go:81
+msgid "another database cleanup or maintenance is in progress"
+msgstr "另一個資料庫清理或維護作業正在進行"
+
+#: cmd/dashboard/controller/backup.go:113
 msgid "invalid backup name"
 msgstr "備份名稱無效"
 
-#: cmd/dashboard/controller/backup.go:113
+#: cmd/dashboard/controller/backup.go:114
 msgid "backup password is already set; change or reset it instead"
 msgstr "備份密碼已設定，請改為修改或重設"
 
-#: cmd/dashboard/controller/backup.go:114
+#: cmd/dashboard/controller/backup.go:115
 msgid "backup password is not set"
 msgstr "尚未設定備份密碼"
 
-#: cmd/dashboard/controller/backup.go:115
+#: cmd/dashboard/controller/backup.go:116
 msgid "type RESET to confirm resetting the backup password"
 msgstr "輸入 RESET 以確認重設備份密碼"
 
-#: cmd/dashboard/controller/backup.go:117
+#: cmd/dashboard/controller/backup.go:118
 msgid "re-enter the secret access key when changing the endpoint or bucket"
 msgstr "修改 Endpoint 或 Bucket 後需要重新填寫 Secret Access Key"
 
-#: cmd/dashboard/controller/backup.go:119
+#: cmd/dashboard/controller/backup.go:120
 msgid "invalid bucket name"
 msgstr "Bucket 名稱無效"
 
-#: cmd/dashboard/controller/backup.go:120
+#: cmd/dashboard/controller/backup.go:121
 msgid "region is too long"
 msgstr "Region 過長"
 
-#: cmd/dashboard/controller/backup.go:122
+#: cmd/dashboard/controller/backup.go:123
 msgid ""
 "prefix may only contain letters, digits, '/', '_' and '-', must not start "
 "with '/' or contain '//'"
-msgstr ""
-"前綴只能包含字母、數字、'/'、'_' 和 '-'，不能以 '/' 開頭，也不能包含 '//'"
+msgstr "前綴只能包含字母、數字、'/'、'_' 和 '-'，不能以 '/' 開頭，也不能包含 '//'"
 
-#: cmd/dashboard/controller/backup.go:124
+#: cmd/dashboard/controller/backup.go:125
 msgid "endpoint must be an absolute URL such as https://s3.example.com"
 msgstr "Endpoint 必須是完整的 URL，例如 https://s3.example.com"
 
-#: cmd/dashboard/controller/backup.go:126
+#: cmd/dashboard/controller/backup.go:127
 msgid "endpoint must not contain credentials, a path, a query or a fragment"
 msgstr "Endpoint 不能包含憑證、路徑、查詢參數或片段"
 
-#: cmd/dashboard/controller/backup.go:128
+#: cmd/dashboard/controller/backup.go:129
 msgid "endpoint must use https://"
 msgstr "Endpoint 必須使用 https://"
 
-#: cmd/dashboard/controller/backup.go:129
+#: cmd/dashboard/controller/backup.go:130
 msgid "backup password must be at least 12 characters"
 msgstr "備份密碼至少需要 12 個字元"
 
-#: cmd/dashboard/controller/backup.go:130
+#: cmd/dashboard/controller/backup.go:131
 msgid "backup password is too long"
 msgstr "備份密碼過長"
 
-#: cmd/dashboard/controller/backup.go:131
+#: cmd/dashboard/controller/backup.go:132
 msgid "wrong backup password or recovery key"
 msgstr "備份密碼或復原金鑰錯誤"
 
-#: cmd/dashboard/controller/backup.go:132
+#: cmd/dashboard/controller/backup.go:133
 msgid "invalid recovery key"
 msgstr "復原金鑰無效"
 
-#: cmd/dashboard/controller/backup.go:133
+#: cmd/dashboard/controller/backup.go:134
 msgid "the key does not belong to this backup"
 msgstr "此金鑰不屬於這個備份"
 
-#: cmd/dashboard/controller/backup.go:134
+#: cmd/dashboard/controller/backup.go:135
 msgid "enter the backup password or the recovery key"
 msgstr "請輸入備份密碼或復原金鑰"
 
-#: cmd/dashboard/controller/backup.go:135
+#: cmd/dashboard/controller/backup.go:136
 msgid "too many attempts, try again later"
 msgstr "嘗試次數過多，請稍後再試"
 
-#: cmd/dashboard/controller/backup.go:136
+#: cmd/dashboard/controller/backup.go:137
 msgid "the backup does not match the selected checksum"
 msgstr "備份與所選校驗值不符"
 
-#: cmd/dashboard/controller/backup.go:137
+#: cmd/dashboard/controller/backup.go:138
 msgid "the confirmation text does not match the backup name"
 msgstr "確認文字與備份名稱不一致"
 
-#: cmd/dashboard/controller/backup.go:139
+#: cmd/dashboard/controller/backup.go:140
 msgid "all warnings that require confirmation must be acknowledged"
 msgstr "需要確認的警告必須全部確認"
 
-#: cmd/dashboard/controller/backup.go:141
+#: cmd/dashboard/controller/backup.go:142
 msgid "not a nezha backup file"
 msgstr "不是哪吒備份檔案"
 
-#: cmd/dashboard/controller/backup.go:142
+#: cmd/dashboard/controller/backup.go:143
 msgid "malformed backup header"
 msgstr "備份檔頭格式錯誤"
 
-#: cmd/dashboard/controller/backup.go:143
+#: cmd/dashboard/controller/backup.go:144
 msgid "unsupported backup format version"
 msgstr "不支援的備份格式版本"
 
-#: cmd/dashboard/controller/backup.go:144
+#: cmd/dashboard/controller/backup.go:145
 msgid "backup file is corrupt or has been modified"
 msgstr "備份檔案已損毀或遭到修改"
 
-#: cmd/dashboard/controller/backup.go:145
+#: cmd/dashboard/controller/backup.go:146
 msgid "backup not found"
 msgstr "找不到備份"
 
-#: cmd/dashboard/controller/backup.go:146
+#: cmd/dashboard/controller/backup.go:147
 msgid "backups are unavailable on this dashboard"
 msgstr "此面板無法使用備份功能"
 
-#: cmd/dashboard/controller/backup.go:147
+#: cmd/dashboard/controller/backup.go:148
 msgid "enter your login password to confirm this action"
 msgstr "請輸入登入密碼以確認此操作"
 
-#: cmd/dashboard/controller/backup.go:148
+#: cmd/dashboard/controller/backup.go:149
 msgid "wrong login password"
 msgstr "登入密碼錯誤"
 
-#: cmd/dashboard/controller/backup.go:149
+#: cmd/dashboard/controller/backup.go:150
 msgid "sign in again (within the last 10 minutes) to confirm this action"
 msgstr "請重新登入（10 分鐘內）以確認此操作"
 
-#: cmd/dashboard/controller/backup.go:150
+#: cmd/dashboard/controller/backup.go:151
 msgid "re-authentication is required"
 msgstr "需要重新驗證身分"
 
-#: cmd/dashboard/controller/backup.go:151
+#: cmd/dashboard/controller/backup.go:152
 msgid "only one file can be uploaded"
 msgstr "只能上傳一個檔案"
 
-#: cmd/dashboard/controller/backup.go:152
+#: cmd/dashboard/controller/backup.go:153
 msgid "no backup file uploaded"
 msgstr "未上傳備份檔案"
 
-#: cmd/dashboard/controller/controller.go:291
-#: cmd/dashboard/controller/controller.go:359
-#: cmd/dashboard/controller/oauth2.go:82 cmd/dashboard/controller/oauth2.go:218
+#: cmd/dashboard/controller/controller.go:293
+#: cmd/dashboard/controller/controller.go:361
+#: cmd/dashboard/controller/oauth2.go:82
+#: cmd/dashboard/controller/oauth2.go:218
 #: cmd/dashboard/controller/oauth2.go:228
 #: cmd/dashboard/controller/oauth2.go:363
 #: cmd/dashboard/controller/server_group.go:186
@@ -350,7 +355,7 @@ msgstr "未上傳備份檔案"
 msgid "unauthorized"
 msgstr "未授權"
 
-#: cmd/dashboard/controller/controller.go:314
+#: cmd/dashboard/controller/controller.go:316
 msgid "database error"
 msgstr "資料庫錯誤"
 
@@ -362,6 +367,25 @@ msgstr "排程任務不能被告警觸發"
 #, c-format
 msgid "task id %d does not exist"
 msgstr "任務 id %d 不存在"
+
+#: cmd/dashboard/controller/database.go:73
+#, c-format
+msgid "retention days must be between %d and %d"
+msgstr "保留天數必須介於 %d 到 %d 之間"
+
+#: cmd/dashboard/controller/database.go:75
+msgid "service history is not stored in the SQLite database"
+msgstr "服務監控歷史未儲存在 SQLite 資料庫中"
+
+#: cmd/dashboard/controller/database.go:77
+msgid "vacuum mode must be none, online or restart"
+msgstr "壓縮方式必須是 none、online 或 restart"
+
+#: cmd/dashboard/controller/database.go:79
+msgid ""
+"the dashboard cannot restart itself, so it cannot compact the database while"
+" restarting"
+msgstr "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"
 
 #: cmd/dashboard/controller/ddns.go:71 cmd/dashboard/controller/ddns.go:132
 msgid "the retry count must be an integer between 1 and 10"
@@ -378,6 +402,14 @@ msgstr "配置 id %d 不存在"
 #: cmd/dashboard/controller/terminal.go:52
 msgid "server not found or not connected"
 msgstr "伺服器未找到或仍未連線"
+
+#: cmd/dashboard/controller/login_origin.go:38
+msgid ""
+"Login was refused because the request Origin does not match the Host "
+"received by the dashboard. If you use a reverse proxy, make sure it forwards"
+" the original Host header, including the port."
+msgstr ""
+"登入被拒絕：請求的 Origin 與面板收到的 Host 不一致。如果使用了反向代理，請確認它原樣轉發了瀏覽器的 Host 請求標頭（包括連接埠）。"
 
 #: cmd/dashboard/controller/nat.go:58 cmd/dashboard/controller/nat.go:63
 #: cmd/dashboard/controller/nat.go:127 cmd/dashboard/controller/nat.go:132
@@ -406,7 +438,8 @@ msgstr "通知方式 id 無效"
 msgid "group id %d does not exist"
 msgstr "組 id %d 不存在"
 
-#: cmd/dashboard/controller/oauth2.go:65 cmd/dashboard/controller/oauth2.go:140
+#: cmd/dashboard/controller/oauth2.go:65
+#: cmd/dashboard/controller/oauth2.go:140
 msgid "provider is required"
 msgstr "需要提供者"
 
@@ -414,7 +447,8 @@ msgstr "需要提供者"
 msgid "invalid OAuth action"
 msgstr "無效的 OAuth 操作"
 
-#: cmd/dashboard/controller/oauth2.go:88 cmd/dashboard/controller/oauth2.go:144
+#: cmd/dashboard/controller/oauth2.go:88
+#: cmd/dashboard/controller/oauth2.go:144
 #: cmd/dashboard/controller/oauth2.go:196
 msgid "provider not found"
 msgstr "未找到提供者"
@@ -478,7 +512,8 @@ msgstr "解析 %s 時發生錯誤：%v"
 msgid "too many rules, at most %d"
 msgstr "規則過多，最多 %d 條"
 
-#: cmd/dashboard/controller/server.go:84 cmd/dashboard/controller/server.go:129
+#: cmd/dashboard/controller/server.go:84
+#: cmd/dashboard/controller/server.go:129
 #, c-format
 msgid "server id %d does not exist"
 msgstr "伺服器 id %d 不存在"
@@ -607,8 +642,7 @@ msgstr "TLS 證書將在 7 天內過期。過期時間為：%s"
 msgid ""
 "TLS certificate changed, old: issuer %s, expires at %s; new: issuer %s, "
 "expires at %s"
-msgstr ""
-"TLS 證書發生更改，舊值：頒發者 %s，過期日 %s；新值：頒發者 %s，過期日 %s"
+msgstr "TLS 證書發生更改，舊值：頒發者 %s，過期日 %s；新值：頒發者 %s，過期日 %s"
 
 #: service/singleton/servicesentinel.go:1096
 #, c-format
@@ -625,70 +659,30 @@ msgstr "[延遲告警] %s %2f < %2f，報告服務: %s"
 msgid "[%s] %s Reporter: %s"
 msgstr "[%s] %s 報告服務：%s"
 
-#: service/singleton/servicesentinel.go:1122
+#: service/singleton/servicesentinel.go:1127
 #, c-format
 msgid "[%s] %s Reporter: %s, Error: %s"
 msgstr "[%s] %s 報告服務：%s，錯誤資訊：%s"
 
-#: service/singleton/servicesentinel.go:1162
+#: service/singleton/servicesentinel.go:1168
 msgid "No Data"
 msgstr "無資料"
 
-#: service/singleton/servicesentinel.go:1164
+#: service/singleton/servicesentinel.go:1170
 msgid "Good"
 msgstr "正常"
 
-#: service/singleton/servicesentinel.go:1166
+#: service/singleton/servicesentinel.go:1172
 msgid "Low Availability"
 msgstr "低可用"
 
-#: service/singleton/servicesentinel.go:1168
+#: service/singleton/servicesentinel.go:1174
 msgid "Down"
 msgstr "故障"
 
 #: service/singleton/user.go:132
 msgid "user id not specified"
 msgstr "使用者 ID 未指定"
-
-#~ msgid "timeout: no connection established"
-#~ msgstr "超時：無連線建立"
-
-#~ msgid "timeout: user connection not established"
-#~ msgstr "超時：使用者連線未建立"
-
-#~ msgid "timeout: agent connection not established"
-#~ msgstr "超時：agent 連線未建立"
-
-#: cmd/dashboard/controller/backup.go:112
-#: cmd/dashboard/controller/database.go:81
-msgid "another database cleanup or maintenance is in progress"
-msgstr "另一個資料庫清理或維護作業正在進行"
-
-#: cmd/dashboard/controller/database.go:73
-#, c-format
-msgid "retention days must be between %d and %d"
-msgstr "保留天數必須介於 %d 到 %d 之間"
-
-#: cmd/dashboard/controller/database.go:75
-msgid "service history is not stored in the SQLite database"
-msgstr "服務監控歷史未儲存在 SQLite 資料庫中"
-
-#: cmd/dashboard/controller/database.go:77
-msgid "vacuum mode must be none, online or restart"
-msgstr "壓縮方式必須是 none、online 或 restart"
-
-#: cmd/dashboard/controller/database.go:79
-msgid "the dashboard cannot restart itself, so it cannot compact the database while restarting"
-msgstr "面板無法自動重新啟動，不能使用「重新啟動時壓縮」"
-
-#: cmd/dashboard/controller/login_origin.go:39
-msgid ""
-"Login was refused because the request Origin does not match the Host "
-"received by the dashboard. If you use a reverse proxy, make sure it forwards "
-"the original Host header, including the port."
-msgstr ""
-"登入被拒絕：請求的 Origin 與面板收到的 Host 不一致。如果使用了反向代理，請確"
-"認它原樣轉發了瀏覽器的 Host 請求標頭（包括連接埠）。"
 
 #: cmd/dashboard/controller/database.go:102
 msgid "vacuum mode must be online or restart"
@@ -700,5 +694,16 @@ msgid "auto cleanup retention days must be 0 or between %d and %d"
 msgstr "自動清理保留天數必須為 0 或介於 %d 到 %d 之間"
 
 #: cmd/dashboard/controller/database.go:129
-msgid "not enough free disk space to compact the database while restarting; nothing was deleted"
+msgid ""
+"not enough free disk space to compact the database while restarting; nothing"
+" was deleted"
 msgstr "磁碟剩餘空間不足，無法在重新啟動時壓縮資料庫；未刪除任何資料"
+
+#~ msgid "timeout: no connection established"
+#~ msgstr "超時：無連線建立"
+
+#~ msgid "timeout: user connection not established"
+#~ msgstr "超時：使用者連線未建立"
+
+#~ msgid "timeout: agent connection not established"
+#~ msgstr "超時：agent 連線未建立"

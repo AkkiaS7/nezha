@@ -2,7 +2,7 @@
   name: "OfficialAdmin"
   repository: "https://github.com/AkkiaS7/nezha-admin-frontend"
   author: "AkkiaS7"
-  version: "v2.6.1-selfhost.3"
+  version: "v2.7.2-selfhost.4"
   is_admin: true
   is_official: true
 - path: "user-dist"
@@ -25,4 +25,4 @@
   name: "Aobobo"
   repository: "https://github.com/hi2shark/aobobo"
   author: "hi2shark"
-  version: "v1.5.4"
+  version: "v1.5.6"

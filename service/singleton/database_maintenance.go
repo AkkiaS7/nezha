@@ -296,12 +296,13 @@ func GetDatabaseUsage(ctx context.Context, retentionDays int) (*model.DatabaseUs
 	if err != nil {
 		return nil, err
 	}
-	diskFree, _ := st.diskFree()
+	diskFree, diskFreeKnown := st.diskFree()
 	incremental := st.autoVacuum == autoVacuumIncremental
 	u := &model.DatabaseUsage{
 		DBSize:           st.size(),
 		FreePagesSize:    st.freeSize(),
 		DiskFree:         diskFree,
+		DiskFreeKnown:    diskFreeKnown,
 		RestartAvailable: restartAvailable(st.path),
 		// Computed from the current state, as the maintenance decides, so
 		// it clears once a compaction turns the database incremental.
@@ -415,8 +416,8 @@ func countHistoryRows(ctx context.Context) (int64, bool, error) {
 
 // estimateHistoryCleanup counts the rows a cleanup would delete and scales
 // the space they take by their share of the rows; other tables are small next
-// to service history. Measured against cleanup + VACUUM this is within about
-// 10%, slightly high because pages are not full.
+// to service history. The space is scaled by row count, so the actual result
+// may differ.
 func estimateHistoryCleanup(ctx context.Context, days int, st dbFileStats, total int64) (*model.HistoryCleanupEstimate, error) {
 	e := &model.HistoryCleanupEstimate{RetentionDays: days}
 	now := time.Now()
