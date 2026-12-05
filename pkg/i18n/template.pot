@@ -676,3 +676,7 @@ msgstr ""
 #: service/singleton/user.go:132
 msgid "user id not specified"
 msgstr ""
+
+#: cmd/dashboard/controller/ddns.go:242
+msgid "unsupported DDNS provider"
+msgstr ""

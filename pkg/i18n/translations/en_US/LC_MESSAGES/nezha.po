@@ -330,3 +330,7 @@ msgstr ""
 "Login was refused because the request Origin does not match the Host "
 "received by the dashboard. If you use a reverse proxy, make sure it forwards "
 "the original Host header, including the port."
+
+#: cmd/dashboard/controller/ddns.go:242
+msgid "unsupported DDNS provider"
+msgstr "unsupported DDNS provider"
