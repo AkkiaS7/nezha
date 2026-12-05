@@ -278,8 +278,15 @@ func TestSnapshotUnderConcurrentWrites(t *testing.T) {
 	for i := range 3 {
 		conn, err := e.db.Conn(ctx)
 		require.NoError(t, err)
+		// Registered before any assertion so a failing require still frees
+		// the writer: cleanups run last-in first-out, so the transaction is
+		// rolled back before its connection closes and before the database
+		// and its temp directory are removed. After the success path has
+		// committed and closed, both calls are harmless no-ops.
+		t.Cleanup(func() { _ = conn.Close() })
 		tx, err := conn.BeginTx(ctx, nil)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = tx.Rollback() })
 		_, err = tx.ExecContext(ctx, "INSERT INTO servers (name) VALUES (?)", strings.Repeat("x", i+1))
 		require.NoError(t, err)
 
