@@ -313,7 +313,7 @@ func TestServerSnapshotWriteDuringFailedHourlyRecord(t *testing.T) {
 
 	var row model.ServerSnapshot
 	require.NoError(t, DB.First(&row, "server_id = ?", 1).Error)
-	require.Equal(t, [2]uint64{100, 10}, [2]uint64{row.PrevTransferIn, row.PrevTransferOut})
+	require.Equal(t, [2]uint64{100, 10}, [2]uint64{uint64(row.PrevTransferIn), uint64(row.PrevTransferOut)})
 	in, _ := recordedTransfer(t)
 	require.Zero(t, in)
 
@@ -393,4 +393,115 @@ func TestServerSnapshotCountryCodeConcurrentWithFlush(t *testing.T) {
 	require.NoError(t, DB.First(&row, "server_id = ?", 1).Error)
 	require.Equal(t, countries[199%len(countries)], row.CountryCode)
 	require.Equal(t, s.RuntimeSnapshot().Revision, row.Revision)
+}
+
+// Servers reporting counters beyond what SQLite stores must not keep the others'
+// snapshots and hourly records from being saved, nor their own snapshots.
+func TestServerSnapshotOutOfRangeCountersAreIsolated(t *testing.T) {
+	setupServerSnapshotTest(t)
+	require.NoError(t, DB.Exec("INSERT INTO servers (id, name, uuid) VALUES (2, 'server-2', 'online-history-test-2'), (3, 'server-3', 'online-history-test-3')").Error)
+	normal := restartDashboard(t)
+	// bigTotals reports totals beyond 2^63 from the start, so its transfer
+	// snapshots are that large; bigDelta's traffic since them is.
+	bigTotals, ok := ServerShared.Get(2)
+	require.True(t, ok)
+	bigDelta, ok := ServerShared.Get(3)
+	require.True(t, ok)
+
+	const huge = uint64(1) << 63
+	leases := map[*model.Server]model.StateStreamLease{}
+	for _, s := range []*model.Server{normal, bigTotals, bigDelta} {
+		reportHost(t, s, model.Host{BootTime: 1000})
+		leases[s] = s.AttachStateStream(&fakeStateStream{})
+	}
+	reportState(t, leases[normal], normal, model.HostState{NetInTransfer: 100, NetOutTransfer: 10})
+	reportState(t, leases[bigTotals], bigTotals, model.HostState{NetInTransfer: huge + 100, NetOutTransfer: huge + 10})
+	reportState(t, leases[bigDelta], bigDelta, model.HostState{NetInTransfer: 100, NetOutTransfer: 10})
+	reportState(t, leases[normal], normal, model.HostState{NetInTransfer: 300, NetOutTransfer: 30})
+	reportState(t, leases[bigTotals], bigTotals, model.HostState{NetInTransfer: huge + 150, NetOutTransfer: huge + 15})
+	reportState(t, leases[bigDelta], bigDelta, model.HostState{NetInTransfer: huge + 100, NetOutTransfer: huge + 10})
+
+	// Snapshots: all are written, counters beyond 2^63 included.
+	ServerSnapshotShared.Flush(false)
+	var rows []model.ServerSnapshot
+	require.NoError(t, DB.Order("server_id").Find(&rows).Error)
+	require.Len(t, rows, 3)
+	require.Equal(t, uint64(100), uint64(rows[0].PrevTransferIn))
+	require.Equal(t, huge+100, uint64(rows[1].PrevTransferIn), "stored without loss")
+
+	// Hourly record: bigDelta's traffic cannot be stored; the others' is, and
+	// their snapshots move on.
+	RecordTransferHourlyUsage()
+	var transfers []model.Transfer
+	require.NoError(t, DB.Order("server_id").Find(&transfers).Error)
+	require.Len(t, transfers, 2)
+	require.Equal(t, [2]uint64{200, 20}, [2]uint64{transfers[0].In, transfers[0].Out})
+	require.Equal(t, [2]uint64{50, 5}, [2]uint64{transfers[1].In, transfers[1].Out})
+	require.Equal(t, uint64(300), normal.RuntimeSnapshot().PrevTransferInSnapshot)
+	var row model.ServerSnapshot
+	require.NoError(t, DB.First(&row, "server_id = ?", 1).Error)
+	require.Equal(t, uint64(300), uint64(row.PrevTransferIn))
+	require.Equal(t, uint64(100), bigDelta.RuntimeSnapshot().PrevTransferInSnapshot, "not moved without its record")
+
+	// And it keeps going.
+	reportState(t, leases[normal], normal, model.HostState{NetInTransfer: 350, NetOutTransfer: 35})
+	RecordTransferHourlyUsage()
+	in, _ := recordedTransfer(t)
+	require.Equal(t, uint64(250), in)
+
+	// Restoring the snapshots does not break startup, and without new
+	// reports the next record finds no traffic for the servers whose traffic
+	// was recorded.
+	ServerSnapshotShared.Flush(true)
+	restartDashboard(t)
+	restored, ok := ServerShared.Get(2)
+	require.True(t, ok)
+	require.Equal(t, huge+150, restored.RuntimeSnapshot().State.NetInTransfer)
+	require.Equal(t, huge+150, restored.RuntimeSnapshot().PrevTransferInSnapshot)
+	countRecorded := func() int64 {
+		var n int64
+		require.NoError(t, DB.Model(&model.Transfer{}).Where("server_id IN ?", []uint64{1, 2}).Count(&n).Error)
+		return n
+	}
+	before := countRecorded()
+	RecordTransferHourlyUsage()
+	require.Equal(t, before, countRecorded())
+}
+
+// Totals beyond 2^63, already settled (the transfer snapshots equal the
+// state), survive a restore unchanged: without new reports, with the same
+// totals reported again, and with a small growth, the traffic is exactly what
+// the Agent counted since.
+func TestServerSnapshotSettledLargeTotalsRoundTrip(t *testing.T) {
+	setupServerSnapshotTest(t)
+	s := restartDashboard(t)
+	const huge = uint64(1) << 63
+	reportHost(t, s, model.Host{BootTime: 1000})
+	lease := s.AttachStateStream(&fakeStateStream{})
+	reportState(t, lease, s, model.HostState{NetInTransfer: huge, NetOutTransfer: huge + 1})
+	runtime := s.RuntimeSnapshot()
+	require.Equal(t, [2]uint64{huge, huge + 1}, [2]uint64{runtime.PrevTransferInSnapshot, runtime.PrevTransferOutSnapshot})
+	ServerSnapshotShared.Flush(false)
+
+	restored := restartDashboard(t)
+	advance, _, ok := restored.PeekTransferAdvance()
+	require.True(t, ok)
+	require.Zero(t, advance.DeltaIn, "before the first report")
+	require.Zero(t, advance.DeltaOut)
+
+	reportHost(t, restored, model.Host{BootTime: 1000})
+	lease = restored.AttachStateStream(&fakeStateStream{})
+	reportState(t, lease, restored, model.HostState{NetInTransfer: huge, NetOutTransfer: huge + 1})
+	advance, _, _ = restored.PeekTransferAdvance()
+	require.Zero(t, advance.DeltaIn, "the same totals reported again")
+	require.Zero(t, advance.DeltaOut)
+	RecordTransferHourlyUsage(restored)
+	in, out := recordedTransfer(t)
+	require.Zero(t, in)
+	require.Zero(t, out)
+
+	reportState(t, lease, restored, model.HostState{NetInTransfer: huge + 5, NetOutTransfer: huge + 3})
+	RecordTransferHourlyUsage(restored)
+	in, out = recordedTransfer(t)
+	require.Equal(t, [2]uint64{5, 2}, [2]uint64{in, out}, "a small growth")
 }

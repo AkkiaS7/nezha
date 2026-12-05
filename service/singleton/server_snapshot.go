@@ -117,13 +117,17 @@ func (w *ServerSnapshotWriter) Flush(all bool) {
 			rows = append(rows, row)
 		}
 	}
-	if err := DB.Transaction(func(tx *gorm.DB) error { return upsertServerSnapshots(tx, rows) }); err != nil {
-		log.Printf("NEZHA>> Failed to persist server snapshots: %v", err)
-		w.mu.Lock()
-		for id := range dirty {
-			w.dirty[id] = struct{}{}
+	err := DB.Transaction(func(tx *gorm.DB) error { return upsertServerSnapshots(tx, rows) })
+	if err == nil {
+		return
+	}
+	log.Printf("NEZHA>> Failed to persist server snapshots in one batch, persisting them per server: %v", err)
+	// A server whose snapshot cannot be written must not hold back the others.
+	for _, row := range rows {
+		if err := upsertServerSnapshots(DB, []model.ServerSnapshot{row}); err != nil {
+			log.Printf("NEZHA>> Failed to persist the snapshot of server %d: %v", row.ServerID, err)
+			w.MarkDirty(row.ServerID)
 		}
-		w.mu.Unlock()
 	}
 }
 
@@ -146,8 +150,8 @@ func buildServerSnapshot(serverID uint64, runtime model.RuntimeSnapshot) model.S
 	row := model.ServerSnapshot{
 		ServerID:        serverID,
 		CountryCode:     runtime.CountryCode,
-		PrevTransferIn:  runtime.PrevTransferInSnapshot,
-		PrevTransferOut: runtime.PrevTransferOutSnapshot,
+		PrevTransferIn:  int64(runtime.PrevTransferInSnapshot),
+		PrevTransferOut: int64(runtime.PrevTransferOutSnapshot),
 		Revision:        runtime.Revision,
 		UpdatedAt:       time.Now().UTC(),
 	}
@@ -249,8 +253,8 @@ func restoreServerSnapshot(s *model.Server, row model.ServerSnapshot) {
 	s.Host = &host
 	s.State = &state
 	s.GeoIP = &model.GeoIP{CountryCode: row.CountryCode}
-	s.PrevTransferInSnapshot = row.PrevTransferIn
-	s.PrevTransferOutSnapshot = row.PrevTransferOut
+	s.PrevTransferInSnapshot = uint64(row.PrevTransferIn)
+	s.PrevTransferOutSnapshot = uint64(row.PrevTransferOut)
 }
 
 // DeleteServerSnapshots removes the snapshots of deleted servers, after the
