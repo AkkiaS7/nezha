@@ -74,8 +74,15 @@ type taskStreamHolder struct {
 	failed       chan struct{}
 	failOnce     sync.Once
 	queueMu      sync.Mutex
-	queue        []queuedAgentTask
+	queues       agentTaskQueues
 	queueRunning bool
+	// serverID and the log settings identify and rate-limit this stream's
+	// delivery logs; they are fixed when the stream is published.
+	serverID uint64
+	logState *agentTaskLogState
+	logf     func(format string, v ...any)
+	logBurst time.Duration
+	logEvery time.Duration
 }
 
 type serverRuntimeHolder struct {
@@ -271,7 +278,7 @@ func (s *Server) SetTaskStream(stream pb.NezhaService_RequestTaskServer) {
 		}
 		return
 	}
-	if old := s.taskStream.Swap(&taskStreamHolder{s: stream, sendPermit: make(chan struct{}, 1), failed: make(chan struct{})}); old != nil {
+	if old := s.taskStream.Swap(newTaskStreamHolder(stream, s.ID)); old != nil {
 		old.fail()
 	}
 }
