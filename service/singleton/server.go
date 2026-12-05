@@ -39,9 +39,13 @@ func NewServerClass() *ServerClass {
 	var servers []model.Server
 	now := time.Now()
 	DB.Find(&servers)
+	snapshots := loadServerSnapshots()
 	for i := range servers {
 		innerS := &servers[i]
 		innerS.LastActive = persistedLastActive(innerS.ID, now)
+		if row, ok := snapshots[innerS.ID]; ok {
+			restoreServerSnapshot(innerS, row)
+		}
 		model.InitServer(innerS)
 		sc.list[innerS.ID] = innerS
 		sc.uuidToID[innerS.UUID] = innerS.ID
@@ -75,7 +79,9 @@ func persistedLastActive(serverID uint64, now time.Time) time.Time {
 	if len(lastActive) == 0 || lastActive[0].IsZero() || lastActive[0].After(now) {
 		return time.Time{}
 	}
-	return lastActive[0]
+	// Reports set LastActive from time.Now(); use the same location so the
+	// restored value is serialized with the dashboard's offset like they are.
+	return lastActive[0].Local()
 }
 
 // latestOnlineSession selects the server's latest online session, served by
@@ -196,6 +202,7 @@ func (c *ServerClass) Delete(idList []uint64) {
 	c.listMu.Unlock()
 
 	c.sortList()
+	ServerSnapshotShared.Forget(idList)
 }
 
 // setUserID updates in-memory ownership under the server lifecycle lock so a
