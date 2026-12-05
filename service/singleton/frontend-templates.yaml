@@ -2,7 +2,7 @@
   name: "OfficialAdmin"
   repository: "https://github.com/AkkiaS7/nezha-admin-frontend"
   author: "AkkiaS7"
-  version: "v2.8.0-selfhost.2"
+  version: "v2.8.0-selfhost.3"
   is_admin: true
   is_official: true
 - path: "user-dist"
