@@ -186,8 +186,8 @@ func TestVacuumOnRestartFailureAndDiskFull(t *testing.T) {
 	RunPendingVacuum()
 	job := currentHistoryJob()
 	require.Equal(t, model.HistoryCleanupFailed, job.State)
-	require.NotContains(t, job.Error, "injected VACUUM failure")
-	require.Contains(t, job.Error, "VACUUM failed")
+	// The error itself is only logged (see TestMaintenanceJobErrorsNameTheStepOnly).
+	require.Equal(t, "deleted 7 rows, but VACUUM failed; see the dashboard log for details", job.Error)
 
 	execVacuum = originalExec
 	diskFreeFunc = func(string) (int64, error) { return 1, nil }

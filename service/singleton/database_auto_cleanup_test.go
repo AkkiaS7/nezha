@@ -2,6 +2,7 @@ package singleton
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -43,7 +44,7 @@ func TestAutoHistoryCleanupDisabledDoesNothing(t *testing.T) {
 	RunAutoHistoryCleanup()
 
 	require.Equal(t, total, historyRowCount(t))
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 }
 
 func TestAutoHistoryCleanupOutOfRangeConfigTreatedAsDisabled(t *testing.T) {
@@ -57,7 +58,7 @@ func TestAutoHistoryCleanupOutOfRangeConfigTreatedAsDisabled(t *testing.T) {
 			require.Zero(t, Conf.AutoHistoryRetentionDays())
 			RunAutoHistoryCleanup()
 			require.Equal(t, total, historyRowCount(t))
-			require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+			requireNoHistoryJob(t)
 		})
 	}
 }
@@ -75,7 +76,7 @@ func TestAutoHistoryCleanupDeletesByRetentionRulesWithoutVacuum(t *testing.T) {
 	RunAutoHistoryCleanup()
 
 	require.Zero(t, vacuums.Load(), "automatic cleanup must not run full VACUUM")
-	job := currentHistoryJob()
+	job := currentAutoHistoryJob()
 	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
 	require.Equal(t, model.HistoryCleanupTriggerAuto, job.Trigger)
 	require.False(t, job.CompactOnly)
@@ -112,7 +113,7 @@ func TestAutoHistoryCleanupSkipsWhenLockHeld(t *testing.T) {
 	dbMaintenanceMu.Unlock()
 
 	require.Equal(t, total, historyRowCount(t))
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 }
 
 func TestAutoHistoryCleanupStopsMidRunWhenDisabled(t *testing.T) {
@@ -130,7 +131,7 @@ func TestAutoHistoryCleanupStopsMidRunWhenDisabled(t *testing.T) {
 	}()
 
 	require.Eventually(t, func() bool {
-		j := currentHistoryJob()
+		j := currentAutoHistoryJob()
 		return j.State == model.HistoryCleanupDeleting && j.DeletedRows >= historyCleanupBatchSize
 	}, 10*time.Second, 2*time.Millisecond)
 
@@ -145,7 +146,7 @@ func TestAutoHistoryCleanupStopsMidRunWhenDisabled(t *testing.T) {
 		t.Fatal("automatic cleanup did not stop after being disabled")
 	}
 
-	job := currentHistoryJob()
+	job := currentAutoHistoryJob()
 	require.Equal(t, model.HistoryCleanupSucceeded, job.State)
 	require.Equal(t, model.HistoryCleanupTriggerAuto, job.Trigger)
 	require.GreaterOrEqual(t, job.DeletedRows, int64(historyCleanupBatchSize))
@@ -160,7 +161,7 @@ func TestAutoHistoryCleanupSkipsWhenHistoryUnavailable(t *testing.T) {
 	require.NoError(t, DB.Migrator().DropTable(&model.ServiceHistory{}))
 
 	RunAutoHistoryCleanup()
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 
 	_, err := SetAutoHistoryRetentionDays(30)
 	require.ErrorIs(t, err, ErrServiceHistoryUnavailable)
@@ -184,7 +185,7 @@ func TestSetAutoHistoryRetentionDaysPersistsAndValidates(t *testing.T) {
 	require.Equal(t, 30, Conf.AutoHistoryRetentionDays())
 	// Changing retention does not run cleanup immediately.
 	require.Equal(t, total, historyRowCount(t))
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 
 	// Reload from disk to confirm persistence.
 	reloaded := &model.Config{}
@@ -236,7 +237,7 @@ func TestAutoHistoryCleanupIgnoresUnsavedRetention(t *testing.T) {
 	require.Zero(t, Conf.AutoHistoryRetentionDays())
 	RunAutoHistoryCleanup()
 	require.Equal(t, total, historyRowCount(t))
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 	u, err := GetDatabaseUsage(context.Background(), 0)
 	require.NoError(t, err)
 	require.Zero(t, u.AutoRetentionDays)
@@ -254,7 +255,7 @@ func TestAutoHistoryCleanupIgnoresUnsavedRetention(t *testing.T) {
 	require.Zero(t, Conf.AutoHistoryRetentionDays())
 	RunAutoHistoryCleanup()
 	require.Equal(t, total, historyRowCount(t))
-	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	requireNoHistoryJob(t)
 	require.NoError(t, Conf.Save())
 	require.Zero(t, reload())
 
@@ -456,7 +457,7 @@ func TestAutoHistoryCleanupWalksIDWindows(t *testing.T) {
 
 	RunAutoHistoryCleanup()
 
-	job := currentHistoryJob()
+	job := currentAutoHistoryJob()
 	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
 	require.Equal(t, model.HistoryCleanupTriggerAuto, job.Trigger)
 	require.Equal(t, int64(f.deleted+1), job.DeletedRows)
@@ -505,5 +506,119 @@ func TestAutoHistoryCleanupLocksBeforeReadingTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 	require.Equal(t, int64(f.kept+f.deleted), historyRowCount(t))
+	requireNoHistoryJob(t)
+}
+
+// Turning the automatic cleanup off works even when service history is not in
+// SQLite: a dashboard that moved to TSDB must be able to clear a retention it
+// saved earlier, or the cleanup would resume with it once the table came back.
+// Enabling it still needs the history.
+func TestSetAutoHistoryRetentionDaysDisablesWithoutHistory(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	cfgPath := setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 90\n")
+	require.Equal(t, 90, Conf.AutoHistoryRetentionDays())
+	require.NoError(t, DB.Migrator().DropTable(&model.ServiceHistory{}))
+
+	_, err := SetAutoHistoryRetentionDays(30)
+	require.ErrorIs(t, err, ErrServiceHistoryUnavailable, "enabling needs the history in SQLite")
+	require.Equal(t, 90, Conf.AutoHistoryRetentionDays())
+
+	days, err := SetAutoHistoryRetentionDays(0)
+	require.NoError(t, err)
+	require.Zero(t, days)
+	require.Zero(t, Conf.AutoHistoryRetentionDays())
+	reloaded := &model.Config{}
+	require.NoError(t, reloaded.Read(cfgPath, nil))
+	require.Zero(t, reloaded.AutoHistoryRetentionDays(), "the cleared retention must survive a restart")
+
+	// A disabled cleanup does nothing once the table is back.
+	require.NoError(t, DB.AutoMigrate(&model.ServiceHistory{}))
+	f := seedHistory(t, time.Now(), 20)
+	RunAutoHistoryCleanup()
+	require.Equal(t, int64(f.kept+f.deleted), historyRowCount(t))
+}
+
+// requireNoHistoryJob checks that neither a manual nor an automatic job ran.
+func requireNoHistoryJob(t *testing.T) {
+	t.Helper()
 	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State)
+	require.Equal(t, model.HistoryCleanupIdle, currentAutoHistoryJob().State)
+}
+
+// The automatic cleanup and the jobs started from the admin page have a
+// slot each in GET /database/usage: the daily cleanup no longer replaces the
+// result of a manual cleanup or compaction, nor the other way round.
+func TestAutoAndManualJobsKeepSeparateResults(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	f := seedHistory(t, time.Now(), 10)
+
+	_, err := StartDatabaseCompaction(model.HistoryVacuumModeOnline)
+	require.NoError(t, err)
+	compaction := waitHistoryCleanup(t)
+	require.Equal(t, model.HistoryCleanupSucceeded, compaction.State, compaction.Error)
+	require.True(t, compaction.CompactOnly)
+
+	RunAutoHistoryCleanup()
+	u, err := GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, compaction, u.Job, "the automatic cleanup replaced the manual result")
+	require.Equal(t, model.HistoryCleanupSucceeded, u.AutoJob.State, u.AutoJob.Error)
+	require.Equal(t, model.HistoryCleanupTriggerAuto, u.AutoJob.Trigger)
+	require.EqualValues(t, f.deleted, u.AutoJob.DeletedRows)
+	auto := u.AutoJob
+
+	seedHistory(t, time.Now(), 10)
+	_, err = StartHistoryCleanup(7, model.HistoryVacuumModeNone)
+	require.NoError(t, err)
+	cleanup := waitHistoryCleanup(t)
+	require.Equal(t, model.HistoryCleanupSucceeded, cleanup.State, cleanup.Error)
+	u, err = GetDatabaseUsage(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, cleanup, u.Job)
+	require.Equal(t, model.HistoryCleanupTriggerManual, u.Job.Trigger)
+	require.Equal(t, auto, u.AutoJob, "the manual cleanup replaced the automatic result")
+
+	// Older clients read job only; newer ones also find auto_job.
+	raw, err := json.Marshal(u)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	require.Contains(t, fields, "job")
+	require.Contains(t, fields, "auto_job")
+}
+
+// The result of a manual compaction while restarting is kept on disk until
+// the next manual job: the automatic cleanup in between must not remove it,
+// or the start after it would no longer report the manual result.
+func TestAutoCleanupKeepsTheRestartCompactionResult(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	restarts := withRestart(t, true)
+	path := testDBPath(t)
+
+	_, err := StartDatabaseCompaction(model.HistoryVacuumModeRestart)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return restarts.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	// The process restarts and compacts, leaving the result marker.
+	dbMaintenanceMu.Unlock()
+	resetHistoryJobs()
+	RunPendingVacuum()
+	manual := currentHistoryJob()
+	require.Equal(t, model.HistoryCleanupSucceeded, manual.State, manual.Error)
+	require.True(t, manual.CompactOnly)
+
+	f := seedHistory(t, time.Now(), 10)
+	RunAutoHistoryCleanup()
+	auto := currentAutoHistoryJob()
+	require.Equal(t, model.HistoryCleanupSucceeded, auto.State, auto.Error)
+	require.EqualValues(t, f.deleted, auto.DeletedRows)
+	_, err = os.Stat(vacuumMarkerPath(path, vacuumResultFile))
+	require.NoError(t, err, "the automatic cleanup removed the result of the manual compaction")
+
+	// The next start reports the manual result again, and no automatic one.
+	resetHistoryJobs()
+	RunPendingVacuum()
+	require.Equal(t, manual, currentHistoryJob())
+	require.Equal(t, model.HistoryCleanupIdle, currentAutoHistoryJob().State)
 }
