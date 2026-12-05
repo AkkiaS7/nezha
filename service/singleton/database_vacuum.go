@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"time"
@@ -213,7 +212,8 @@ func runVacuumOnStart(running string) vacuumMarker {
 	m, err := readVacuumMarker(running)
 	if err != nil {
 		m.Job.State = model.HistoryCleanupFailed
-		m.Job.Error = fmt.Sprintf("the compaction request could not be read: %v", err)
+		log.Printf("NEZHA>> pending database compaction request: %v", err)
+		m.Job.Error = historyJobError(0, "the compaction request could not be read")
 		return m
 	}
 	ctx := context.Background()
@@ -221,7 +221,8 @@ func runVacuumOnStart(running string) vacuumMarker {
 	switch {
 	case err != nil:
 		m.Job.State = model.HistoryCleanupFailed
-		m.Job.Error = err.Error()
+		log.Printf("NEZHA>> pending database compaction statistics: %v", err)
+		m.Job.Error = historyJobError(m.Job.DeletedRows, "reading the database statistics failed")
 	case !vacuumHasSpace(st):
 		m.Job.State = model.HistoryCleanupSucceeded
 		m.Job.VacuumSkipped = model.HistoryVacuumInsufficientDisk
@@ -230,10 +231,8 @@ func runVacuumOnStart(running string) vacuumMarker {
 		started := time.Now()
 		if err := execVacuum(ctx); err != nil {
 			m.Job.State = model.HistoryCleanupFailed
-			m.Job.Error = fmt.Sprintf("VACUUM failed: %v", err)
-			if m.Job.DeletedRows > 0 {
-				m.Job.Error = fmt.Sprintf("deleted %d rows, but VACUUM failed: %v", m.Job.DeletedRows, err)
-			}
+			log.Printf("NEZHA>> pending database compaction failed: %v", err)
+			m.Job.Error = historyJobError(m.Job.DeletedRows, "VACUUM failed")
 		} else {
 			m.Job.State = model.HistoryCleanupSucceeded
 			log.Printf("NEZHA>> Database compacted in %s", time.Since(started).Round(time.Millisecond))

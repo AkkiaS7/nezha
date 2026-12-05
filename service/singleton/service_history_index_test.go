@@ -133,7 +133,7 @@ func TestServiceHistoryQueriesUseIndexes(t *testing.T) {
 		{"SELECT * FROM service_histories WHERE server_id = ? AND created_at >= ? ORDER BY created_at", []any{1, now}, serverCreatedAtIndex},
 		{"SELECT * FROM service_histories WHERE created_at > ? AND created_at < ? AND server_id = 0", []any{now, now}, serverCreatedAtIndex},
 		{"SELECT * FROM service_histories WHERE created_at >= ? AND server_id = 0", []any{now}, serverCreatedAtIndex},
-		{"SELECT id FROM service_histories WHERE created_at < ? LIMIT 1", []any{now}, createdAtIndex},
+		{"SELECT id FROM service_histories WHERE created_at >= ? ORDER BY created_at LIMIT 1", []any{now}, createdAtIndex},
 	}
 	for _, q := range queries {
 		rows, err := DB.Raw("EXPLAIN QUERY PLAN "+q.sql, q.args...).Rows()
