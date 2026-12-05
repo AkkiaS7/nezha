@@ -159,6 +159,7 @@ func (c *ServerClass) Delete(idList []uint64) {
 	}
 
 	c.listMu.Unlock()
+	model.ForgetAgentTaskLogs(idList...)
 
 	c.sortList()
 }
