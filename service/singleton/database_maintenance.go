@@ -602,18 +602,42 @@ func checkRestartVacuumSpace(ctx context.Context, retentionDays int) error {
 	return nil
 }
 
-// failMaintenanceJob publishes job as failed with err.
-func failMaintenanceJob(job model.HistoryCleanupJob, err error) {
+// Failed steps of a maintenance job, as historyJobError reports them.
+const (
+	jobStepReadStats      = "reading the database statistics failed"
+	jobStepDelete         = "deleting the rows failed"
+	jobStepSchedule       = "the compaction could not be scheduled"
+	jobStepIncremental    = "incremental vacuum failed"
+	jobStepVacuum         = "VACUUM failed"
+	jobStepReadRequest    = "the compaction request could not be read"
+	jobStepUnfinishedRun  = "the previous compaction did not finish: the dashboard stopped during VACUUM"
+	jobErrorSeeLogSuffix  = "; see the dashboard log for details"
+	jobErrorDeletedPrefix = "deleted %d rows, but "
+)
+
+// historyJobError is the error a failed job reports to the admin page: the
+// failed step, and for a cleanup the rows already deleted. The error itself
+// (SQLite's text, file paths of the data directory) only goes to the log,
+// like the generic "database error" of the endpoints.
+func historyJobError(job model.HistoryCleanupJob, step string) string {
+	if job.CompactOnly {
+		return step + jobErrorSeeLogSuffix
+	}
+	return fmt.Sprintf(jobErrorDeletedPrefix, job.DeletedRows) + step + jobErrorSeeLogSuffix
+}
+
+// failMaintenanceJob logs err and publishes job as failed at step.
+func failMaintenanceJob(job model.HistoryCleanupJob, step string, err error) {
 	switch {
 	case job.CompactOnly:
-		log.Printf("NEZHA>> database compaction failed: %v", err)
+		log.Printf("NEZHA>> database compaction failed: %s: %v", step, err)
 	case job.Trigger == model.HistoryCleanupTriggerAuto:
-		log.Printf("NEZHA>> automatic service history cleanup failed after deleting %d rows: %v", job.DeletedRows, err)
+		log.Printf("NEZHA>> automatic service history cleanup failed after deleting %d rows: %s: %v", job.DeletedRows, step, err)
 	default:
-		log.Printf("NEZHA>> service history cleanup failed after deleting %d rows: %v", job.DeletedRows, err)
+		log.Printf("NEZHA>> service history cleanup failed after deleting %d rows: %s: %v", job.DeletedRows, step, err)
 	}
 	job.State = model.HistoryCleanupFailed
-	job.Error = err.Error()
+	job.Error = historyJobError(job, step)
 	job.FinishedAt = formatJobTime(time.Now())
 	setHistoryJob(job)
 }
@@ -681,17 +705,16 @@ func deleteHistoryWindowsUntil(ctx context.Context, steps []historyCleanupStep, 
 // dbMaintenanceMu: a job that restarts the dashboard holds it until exit.
 func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 	ctx := context.Background()
-	fail := func(err error) { failMaintenanceJob(job, err) }
 	before, err := readDBFileStats(ctx)
 	if err != nil {
-		fail(err)
+		failMaintenanceJob(job, jobStepReadStats, err)
 		return false
 	}
 	if err := deleteHistoryWindows(ctx, historyCleanupSteps(time.Now(), job.RetentionDays), func(n int64) {
 		job.DeletedRows += n
 		setHistoryJob(job)
 	}); err != nil {
-		fail(err)
+		failMaintenanceJob(job, jobStepDelete, err)
 		return false
 	}
 	return compactAfterJob(ctx, job, dbPath, before)
@@ -739,7 +762,7 @@ func RunAutoHistoryCleanup() {
 	}
 	before, err := readDBFileStats(ctx)
 	if err != nil {
-		failMaintenanceJob(job, err)
+		failMaintenanceJob(job, jobStepReadStats, err)
 		return
 	}
 	if before.path != "" {
@@ -753,7 +776,7 @@ func RunAutoHistoryCleanup() {
 		return autoHistoryRetentionDays() != days
 	})
 	if err != nil {
-		failMaintenanceJob(job, err)
+		failMaintenanceJob(job, jobStepDelete, err)
 		return
 	}
 	job.State = model.HistoryCleanupSucceeded
@@ -770,15 +793,9 @@ func RunAutoHistoryCleanup() {
 // deletes of a cleanup or for a compaction alone, and reports whether the
 // job keeps dbMaintenanceMu (a compaction while restarting).
 func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath string, before dbFileStats) bool {
-	fail := func(err error) {
-		if job.DeletedRows > 0 {
-			err = fmt.Errorf("deleted %d rows, but %w", job.DeletedRows, err)
-		}
-		failMaintenanceJob(job, err)
-	}
 	if job.VacuumMode == model.HistoryVacuumModeRestart {
 		if err := requestVacuumOnRestart(job, dbPath, before.size()); err != nil {
-			fail(fmt.Errorf("the compaction could not be scheduled: %w", err))
+			failMaintenanceJob(job, jobStepSchedule, err)
 			return false
 		}
 		return true
@@ -787,14 +804,14 @@ func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath st
 	if job.VacuumMode == model.HistoryVacuumModeOnline {
 		st, err := readDBFileStats(ctx)
 		if err != nil {
-			fail(err)
+			failMaintenanceJob(job, jobStepReadStats, err)
 			return false
 		}
 		if st.autoVacuum == autoVacuumIncremental {
 			job.State = model.HistoryCleanupVacuuming
 			setHistoryJob(job)
 			if _, err := runIncrementalVacuum(ctx); err != nil {
-				fail(fmt.Errorf("incremental vacuum failed: %w", err))
+				failMaintenanceJob(job, jobStepIncremental, err)
 				return false
 			}
 		} else if !vacuumHasSpace(st) {
@@ -803,7 +820,7 @@ func compactAfterJob(ctx context.Context, job model.HistoryCleanupJob, dbPath st
 			job.State = model.HistoryCleanupVacuuming
 			setHistoryJob(job)
 			if err := execVacuum(ctx); err != nil {
-				fail(fmt.Errorf("VACUUM failed: %w", err))
+				failMaintenanceJob(job, jobStepVacuum, err)
 				return false
 			}
 		}
