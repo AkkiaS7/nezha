@@ -131,6 +131,9 @@ type Config struct {
 	// 内存配置
 	Memory MemoryConf `koanf:"memory" json:"memory"`
 
+	// Agent task queue capacities, see AgentTaskQueueConf.
+	AgentTaskQueue AgentTaskQueueConf `koanf:"agent_task_queue" json:"agent_task_queue"`
+
 	k        *koanf.Koanf `json:"-"`
 	filePath string       `json:"-"`
 
@@ -185,6 +188,9 @@ func (c *Config) Read(path string, frontendTemplates []FrontendTemplate) error {
 
 	err = c.k.UnmarshalWithConf("", c, koanfConf(c))
 	if err != nil {
+		return err
+	}
+	if err := c.AgentTaskQueue.Validate(); err != nil {
 		return err
 	}
 

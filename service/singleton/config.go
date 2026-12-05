@@ -41,6 +41,7 @@ func InitConfigFromPath(path string) error {
 	if err != nil {
 		return err
 	}
+	model.SetAgentTaskQueueCapacities(Conf.AgentTaskQueue)
 	rotated, err := Conf.RotateJWTSecretKeyIfNeeded(Version)
 	if err != nil {
 		return err
