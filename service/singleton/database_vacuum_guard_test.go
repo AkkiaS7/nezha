@@ -3,7 +3,6 @@ package singleton
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,19 +10,6 @@ import (
 
 	"github.com/nezhahq/nezha/model"
 )
-
-// countVacuums replaces execVacuum and counts the VACUUMs that would run.
-func countVacuums(t *testing.T, err error) *atomic.Int32 {
-	t.Helper()
-	var runs atomic.Int32
-	originalExec := execVacuum
-	execVacuum = func(context.Context) error {
-		runs.Add(1)
-		return err
-	}
-	t.Cleanup(func() { execVacuum = originalExec })
-	return &runs
-}
 
 // The usage tells a full disk (a measured 0) from a free space that cannot
 // be read, so the admin page can refuse to compact on a full disk.
@@ -55,7 +41,9 @@ func TestHistoryCleanupFailureHidesInternalErrors(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	seedHistory(t, time.Now(), 0)
 	diskFreeFunc = func(string) (int64, error) { return 1 << 40, nil }
-	countVacuums(t, errors.New("injected VACUUM failure"))
+	originalExec := execVacuum
+	execVacuum = func(context.Context) error { return errors.New("injected VACUUM failure") }
+	t.Cleanup(func() { execVacuum = originalExec })
 
 	_, err := StartHistoryCleanup(7, model.HistoryVacuumModeOnline)
 	require.NoError(t, err)
