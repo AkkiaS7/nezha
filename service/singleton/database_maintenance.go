@@ -83,18 +83,28 @@ var (
 	scheduledJobLockPoll = time.Second
 )
 
+// scheduledJobSleep pauses between two attempts at the lock. Tests replace
+// it to release the lock at a chosen moment.
+var scheduledJobSleep = time.Sleep
+
 // lockDatabaseForScheduledJob takes dbMaintenanceMu, waiting up to
-// scheduledJobLockWait, and reports whether it got it.
+// scheduledJobLockWait, and reports whether it got it. Every attempt is made
+// before the deadline: a lock released only after it, even while this
+// goroutine was still asleep, does not start the job late.
 func lockDatabaseForScheduledJob() bool {
 	deadline := time.Now().Add(scheduledJobLockWait)
 	for {
 		if dbMaintenanceMu.TryLock() {
 			return true
 		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		scheduledJobSleep(min(scheduledJobLockPoll, remaining))
 		if !time.Now().Before(deadline) {
 			return false
 		}
-		time.Sleep(min(scheduledJobLockPoll, max(time.Until(deadline), 0)))
 	}
 }
 
@@ -793,7 +803,9 @@ func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 // disabled or when service history is not in SQLite. When another job holds
 // the lock it publishes a waiting automatic job and waits for the lock (up to
 // scheduledJobLockWait); a run that still cannot start is published as
-// skipped with its reason, not dropped silently.
+// skipped with its reason, not dropped silently. A run that waited uses the
+// retention saved by the time it gets the lock: a saved setting is in effect
+// at once, and keeping the earlier days could delete more than is now kept.
 // It does not run VACUUM or maintainSQLite: freed pages are reused by new
 // writes and reclaimed by periodic maintenance.
 func RunAutoHistoryCleanup() {
