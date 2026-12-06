@@ -375,6 +375,30 @@ func PerformMaintenance() error {
 		return ErrDatabaseBusy
 	}
 	defer dbMaintenanceMu.Unlock()
+	performMaintenanceLocked()
+	return nil
+}
+
+// RunScheduledMaintenance is the weekly PerformMaintenance. Unlike the request
+// from the admin page it waits (up to scheduledJobLockWait) for a cleanup,
+// backup snapshot or other maintenance holding dbMaintenanceMu, so a busy
+// database postpones the week's maintenance instead of skipping it.
+func RunScheduledMaintenance() {
+	started := time.Now()
+	if !lockDatabaseForScheduledJob() {
+		log.Printf("NEZHA>> System maintenance failed: %s (waited %s)", jobStepDatabaseBusy, scheduledJobLockWait)
+		return
+	}
+	defer dbMaintenanceMu.Unlock()
+	if waited := time.Since(started); waited >= scheduledJobLockPoll {
+		log.Printf("NEZHA>> System maintenance waited %s for another database job to finish", waited.Round(time.Second))
+	}
+	performMaintenanceLocked()
+}
+
+// performMaintenanceLocked runs the maintenance; the caller holds
+// dbMaintenanceMu.
+func performMaintenanceLocked() {
 	log.Println("NEZHA>> Starting system maintenance...")
 
 	// 1. SQLite 维护：按空闲页决定跳过、增量 vacuum 或短时 VACUUM，
@@ -389,7 +413,6 @@ func PerformMaintenance() error {
 	}
 
 	log.Println("NEZHA>> System maintenance completed")
-	return nil
 }
 
 // IPDesensitize 根据设置选择是否对IP进行打码处理 返回处理后的IP(关闭打码则返回原IP)

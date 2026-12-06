@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ func newHistoryCleanupTestDB(t *testing.T) {
 	t.Helper()
 	originalDB, originalTSDB, originalBackup := DB, TSDBShared, BackupShared
 	originalPause, originalDiskFree := historyCleanupPause, diskFreeFunc
+	originalLockWait, originalLockPoll := scheduledJobLockWait, scheduledJobLockPoll
 
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "sqlite.db")), &gorm.Config{})
 	require.NoError(t, err)
@@ -33,6 +36,9 @@ func newHistoryCleanupTestDB(t *testing.T) {
 
 	DB, TSDBShared, BackupShared = db, nil, nil
 	historyCleanupPause = 0
+	// Scheduled jobs give up on a held lock quickly in tests; tests of the
+	// wait itself set their own values.
+	scheduledJobLockWait, scheduledJobLockPoll = 100*time.Millisecond, 5*time.Millisecond
 	diskFreeFunc = func(string) (int64, error) { return 0, errors.New("unknown") }
 	resetHistoryJobs()
 	forgetHistoryCount()
@@ -43,6 +49,7 @@ func newHistoryCleanupTestDB(t *testing.T) {
 		_ = sqlDB.Close()
 		DB, TSDBShared, BackupShared = originalDB, originalTSDB, originalBackup
 		historyCleanupPause, diskFreeFunc = originalPause, originalDiskFree
+		scheduledJobLockWait, scheduledJobLockPoll = originalLockWait, originalLockPoll
 		resetHistoryJobs()
 		forgetHistoryCount()
 	})
@@ -528,4 +535,79 @@ func TestHistoryCleanupSkipsIDGaps(t *testing.T) {
 	var left int64
 	require.NoError(t, DB.Model(&model.ServiceHistory{}).Count(&left).Error)
 	require.Equal(t, int64(f.kept), left)
+}
+
+// syncLogBuffer collects log output written from several goroutines.
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *syncLogBuffer {
+	t.Helper()
+	logged := &syncLogBuffer{}
+	originalOutput := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(originalOutput) })
+	return logged
+}
+
+// The weekly maintenance waits for a job holding the shared lock (a backup
+// snapshot, a cleanup) and runs after it, instead of skipping the week as the
+// request from the admin page does.
+func TestScheduledMaintenanceWaitsForTheLock(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	scheduledJobLockWait = 10 * time.Second
+	logged := captureLog(t)
+
+	dbMaintenanceMu.Lock()
+	require.ErrorIs(t, PerformMaintenance(), ErrDatabaseBusy, "the admin page request still answers at once")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunScheduledMaintenance()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("the scheduled maintenance did not wait for the lock")
+	default:
+	}
+	dbMaintenanceMu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scheduled maintenance did not run after the lock was released")
+	}
+	require.Contains(t, logged.String(), "System maintenance completed")
+	require.True(t, dbMaintenanceMu.TryLock(), "the scheduled maintenance kept the lock")
+	dbMaintenanceMu.Unlock()
+}
+
+// When the lock stays held past the wait, the scheduled maintenance logs
+// that it failed and why, and does not run.
+func TestScheduledMaintenanceLogsFailureWhenLockStaysHeld(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	logged := captureLog(t)
+
+	dbMaintenanceMu.Lock()
+	RunScheduledMaintenance()
+	dbMaintenanceMu.Unlock()
+
+	out := logged.String()
+	require.Contains(t, out, "System maintenance failed: "+jobStepDatabaseBusy)
+	require.NotContains(t, out, "Starting system maintenance")
 }
