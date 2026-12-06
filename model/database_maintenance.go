@@ -36,6 +36,20 @@ const (
 	HistoryCleanupRestarting = "restarting"
 	HistoryCleanupSucceeded  = "succeeded"
 	HistoryCleanupFailed     = "failed"
+	// HistoryCleanupWaiting: an automatic cleanup is due but another
+	// database job holds the maintenance lock; it starts once the lock is
+	// free. It does not hold the lock itself.
+	HistoryCleanupWaiting = "waiting"
+	// HistoryCleanupSkipped: an automatic cleanup did not run; SkipReason
+	// says why and FinishedAt when it gave up. Nothing was deleted.
+	HistoryCleanupSkipped = "skipped"
+)
+
+// Why an automatic cleanup was skipped (HistoryCleanupJob.SkipReason).
+const (
+	// HistoryCleanupSkipDatabaseBusy: another cleanup, maintenance, backup
+	// or restore held the database for the whole wait.
+	HistoryCleanupSkipDatabaseBusy = "database_busy"
 )
 
 // How a cleanup compacts the database.
@@ -115,8 +129,8 @@ type DatabaseUsage struct {
 	// cleanup or a compaction, including the result of a compaction run
 	// while the dashboard restarted.
 	Job HistoryCleanupJob `json:"job"`
-	// AutoJob is the last (or running) daily automatic cleanup, idle until
-	// one ran since the dashboard started. It is kept apart from Job, so
+	// AutoJob is the last (or running, waiting or skipped) daily automatic
+	// cleanup, idle until one was due since the dashboard started. It is kept apart from Job, so
 	// neither replaces the result of the other. Always serialized; older
 	// dashboards, which report the automatic cleanup in Job, lack it.
 	AutoJob HistoryCleanupJob `json:"auto_job"`
@@ -170,6 +184,10 @@ type HistoryCleanupJob struct {
 	// Error names the failed step of a failed job (and the rows a cleanup
 	// had already deleted); the error itself is only in the dashboard log.
 	Error string `json:"error"`
+	// SkipReason is the stable reason of a skipped automatic cleanup
+	// (HistoryCleanupSkip*). Omitted in other states and on older
+	// dashboards, which only log a skipped run.
+	SkipReason string `json:"skip_reason,omitempty"`
 }
 
 type HistoryCleanupRequest struct {

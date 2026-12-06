@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nezhahq/nezha/model"
@@ -31,9 +32,12 @@ var (
 )
 
 const (
-	// DefaultAutoHistoryCleanupCron runs daily at 03:00 (offset from 03:30
-	// CleanMonitorHistory and Sunday 04:00 PerformMaintenance).
-	DefaultAutoHistoryCleanupCron = "0 0 3 * * *"
+	// DefaultAutoHistoryCleanupCron runs daily at 03:15: after the default
+	// backup at 03:00 (backup.DefaultCron), which holds dbMaintenanceMu for
+	// its snapshot, and before CleanMonitorHistory at 03:30 and the Sunday
+	// 04:00 maintenance. A run that still meets a database job waits for it
+	// (see lockDatabaseForScheduledJob).
+	DefaultAutoHistoryCleanupCron = "0 15 3 * * *"
 	// EnvAutoHistoryCleanupCron optionally overrides DefaultAutoHistoryCleanupCron
 	// for testing or operator scheduling; it never enables cleanup on its own.
 	EnvAutoHistoryCleanupCron = "NZ_SERVICE_HISTORY_CLEANUP_CRON"
@@ -58,12 +62,56 @@ var historyCleanupPause = 50 * time.Millisecond
 // backup size checks; tests replace it.
 var diskFreeFunc = backup.DiskFree
 
-// dbMaintenanceMu is held by the operations that rewrite large parts of the
-// database: the history cleanup, the SQLite maintenance (PerformMaintenance) and applying a
-// restore (backup.Options.DatabaseLock, from the pre-restore backup until the
-// restart). It is only taken with TryLock, so a request never waits behind a
-// long-running one.
+// dbMaintenanceMu is held by the operations that rewrite or copy large parts
+// of the database: the history cleanup, the SQLite maintenance
+// (PerformMaintenance), the snapshot of a backup and applying a restore
+// (backup.Options.DatabaseLock, from the pre-restore backup until the
+// restart). Requests from the admin page take it
+// with TryLock, so a request never waits behind a long-running one; the
+// scheduled jobs (automatic cleanup, weekly maintenance) wait for it with
+// lockDatabaseForScheduledJob, because jobs that meet (a backup scheduled
+// at the time of the automatic cleanup) would otherwise skip one of them.
 var dbMaintenanceMu sync.Mutex
+
+// scheduledJobLockWait bounds how long a scheduled job waits for
+// dbMaintenanceMu: longer than a backup snapshot can hold it (the backup
+// timeout is 30 minutes) and than a daily cleanup normally takes, short of
+// the next daily run. A compaction while restarting keeps the lock until the
+// process exits, so the wait has to end. Tests shorten both values.
+var (
+	scheduledJobLockWait = time.Hour
+	scheduledJobLockPoll = time.Second
+)
+
+// scheduledJobSleep pauses between two attempts at the lock. Tests replace
+// it to release the lock at a chosen moment.
+var scheduledJobSleep = time.Sleep
+
+// lockDatabaseForScheduledJob takes dbMaintenanceMu, waiting up to
+// scheduledJobLockWait, and reports whether it got it. Every attempt is made
+// before the deadline: a lock released only after it, even while this
+// goroutine was still asleep, does not start the job late.
+func lockDatabaseForScheduledJob() bool {
+	deadline := time.Now().Add(scheduledJobLockWait)
+	for {
+		if dbMaintenanceMu.TryLock() {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		scheduledJobSleep(min(scheduledJobLockPoll, remaining))
+		if !time.Now().Before(deadline) {
+			return false
+		}
+	}
+}
+
+// autoHistoryCleanupActive is set while an automatic cleanup waits for or
+// holds dbMaintenanceMu, so a schedule shorter than the wait (an operator
+// override) does not pile up waiting runs.
+var autoHistoryCleanupActive atomic.Bool
 
 // The last manual job (cleanup or compaction) and the last automatic
 // cleanup have a slot each, so neither replaces the result of the other.
@@ -494,6 +542,14 @@ func currentAutoHistoryJob() model.HistoryCleanupJob {
 	return autoHistoryJob
 }
 
+// restoreAutoHistoryJob puts job back in the automatic slot, whatever its
+// trigger (an idle job has none).
+func restoreAutoHistoryJob(job model.HistoryCleanupJob) {
+	historyJobMu.Lock()
+	autoHistoryJob = job
+	historyJobMu.Unlock()
+}
+
 // setHistoryJob publishes job in the slot of its trigger.
 func setHistoryJob(job model.HistoryCleanupJob) {
 	historyJobMu.Lock()
@@ -629,6 +685,7 @@ const (
 	jobStepVacuum         = "VACUUM failed"
 	jobStepReadRequest    = "the compaction request could not be read"
 	jobStepUnfinishedRun  = "the previous compaction did not finish: the dashboard stopped during VACUUM"
+	jobStepDatabaseBusy   = "another database cleanup, maintenance, backup or restore holds the database"
 	jobErrorSeeLogSuffix  = "; see the dashboard log for details"
 	jobErrorDeletedPrefix = "deleted %d rows, but "
 )
@@ -740,33 +797,57 @@ func runHistoryCleanup(job model.HistoryCleanupJob, dbPath string) bool {
 
 // RunAutoHistoryCleanup deletes expired SQLite service history according to
 // Conf.AutoHistoryRetentionDays in batches, sharing dbMaintenanceMu with
-// manual cleanup, maintenance and restore. It skips when disabled, when
-// service history is not in SQLite, or when another maintenance is running.
+// manual cleanup, maintenance, backup and restore. It does nothing when
+// disabled or when service history is not in SQLite. When another job holds
+// the lock it publishes a waiting automatic job and waits for the lock (up to
+// scheduledJobLockWait); a run that still cannot start is published as
+// skipped with its reason, not dropped silently. A run that waited uses the
+// retention saved by the time it gets the lock: a saved setting is in effect
+// at once, and keeping the earlier days could delete more than is now kept.
 // It does not run VACUUM or maintainSQLite: freed pages are reused by new
 // writes and reclaimed by periodic maintenance.
 func RunAutoHistoryCleanup() {
-	if autoHistoryRetentionDays() == 0 {
+	if autoHistoryRetentionDays() == 0 || DB == nil || TSDBEnabled() {
 		return
 	}
+	if !autoHistoryCleanupActive.CompareAndSwap(false, true) {
+		log.Println("NEZHA>> automatic service history cleanup skipped: the previous automatic cleanup is still waiting or running")
+		return
+	}
+	defer autoHistoryCleanupActive.Store(false)
 	// Take the lock before reading the database, as the manual cleanup does:
 	// during a VACUUM the reads would wait and then fail.
+	var beforeWait *model.HistoryCleanupJob
 	if !dbMaintenanceMu.TryLock() {
-		log.Println("NEZHA>> automatic service history cleanup skipped: another database cleanup or maintenance is in progress")
-		return
+		prev, ok := waitForAutoHistoryCleanupLock()
+		if !ok {
+			return
+		}
+		beforeWait = &prev
 	}
 	defer dbMaintenanceMu.Unlock()
+	// A run that waited shows a waiting job; when it ends below without a
+	// result of its own, the result shown before comes back.
+	restoreSlot := func() {
+		if beforeWait != nil {
+			restoreAutoHistoryJob(*beforeWait)
+		}
+	}
 
 	days := autoHistoryRetentionDays()
 	if days == 0 {
+		restoreSlot()
 		return
 	}
 	ctx := context.Background()
 	available, err := serviceHistoryAvailable(ctx)
 	if err != nil {
 		log.Printf("NEZHA>> automatic service history cleanup skipped: %v", err)
+		restoreSlot()
 		return
 	}
 	if !available {
+		restoreSlot()
 		return
 	}
 	job := model.HistoryCleanupJob{
@@ -800,6 +881,43 @@ func RunAutoHistoryCleanup() {
 		return
 	}
 	log.Printf("NEZHA>> automatic service history cleanup: deleted %d rows older than %d days", job.DeletedRows, job.RetentionDays)
+}
+
+// waitForAutoHistoryCleanupLock waits for dbMaintenanceMu (up to
+// scheduledJobLockWait) for a due automatic cleanup and shows it as waiting
+// meanwhile. It returns the automatic job shown before and whether it got
+// the lock. Without the lock the run is published as skipped, or, when the
+// automatic cleanup was turned off during the wait, the job shown before
+// comes back.
+func waitForAutoHistoryCleanupLock() (model.HistoryCleanupJob, bool) {
+	prev := currentAutoHistoryJob()
+	started := time.Now()
+	job := model.HistoryCleanupJob{
+		State:         model.HistoryCleanupWaiting,
+		Trigger:       model.HistoryCleanupTriggerAuto,
+		RetentionDays: autoHistoryRetentionDays(),
+		VacuumMode:    model.HistoryVacuumModeNone,
+		VacuumSkipped: model.HistoryVacuumNotRequested,
+		StartedAt:     formatJobTime(started),
+	}
+	setHistoryJob(job)
+	log.Println("NEZHA>> automatic service history cleanup is waiting: " + jobStepDatabaseBusy)
+	if lockDatabaseForScheduledJob() {
+		log.Printf("NEZHA>> automatic service history cleanup waited %s for another database job to finish", time.Since(started).Round(time.Second))
+		return prev, true
+	}
+	days := autoHistoryRetentionDays()
+	if days == 0 {
+		restoreAutoHistoryJob(prev)
+		return prev, false
+	}
+	log.Printf("NEZHA>> automatic service history cleanup skipped: %s for %s", jobStepDatabaseBusy, scheduledJobLockWait)
+	job.State = model.HistoryCleanupSkipped
+	job.SkipReason = model.HistoryCleanupSkipDatabaseBusy
+	job.RetentionDays = days
+	job.FinishedAt = formatJobTime(time.Now())
+	setHistoryJob(job)
+	return prev, false
 }
 
 // compactAfterJob compacts the database as job.VacuumMode says, after the
