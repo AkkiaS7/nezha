@@ -102,17 +102,118 @@ func TestAutoHistoryCleanupDeletesByRetentionRulesWithoutVacuum(t *testing.T) {
 	}
 }
 
-func TestAutoHistoryCleanupSkipsWhenLockHeld(t *testing.T) {
+// A run whose lock stays held past scheduledJobLockWait does not vanish: it
+// is published as a failed automatic job and deletes nothing.
+func TestAutoHistoryCleanupReportsFailureWhenLockStaysHeld(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
 	f := seedHistory(t, time.Now(), 20)
 	total := int64(f.kept + f.deleted)
 
 	dbMaintenanceMu.Lock()
+	started := time.Now()
 	RunAutoHistoryCleanup()
+	require.GreaterOrEqual(t, time.Since(started), scheduledJobLockWait, "gave up before the wait was over")
 	dbMaintenanceMu.Unlock()
 
 	require.Equal(t, total, historyRowCount(t))
+	job := currentAutoHistoryJob()
+	require.Equal(t, model.HistoryCleanupFailed, job.State)
+	require.Equal(t, model.HistoryCleanupTriggerAuto, job.Trigger)
+	require.Equal(t, 7, job.RetentionDays)
+	require.Zero(t, job.DeletedRows)
+	require.Contains(t, job.Error, jobStepDatabaseBusy)
+	require.NotEmpty(t, job.StartedAt)
+	require.NotEmpty(t, job.FinishedAt)
+	require.Equal(t, model.HistoryCleanupIdle, currentHistoryJob().State, "the manual slot is left alone")
+}
+
+// The default backup schedule and the automatic cleanup both fire at 03:00.
+// When the backup snapshot wins the shared lock, the cleanup waits for it and
+// then runs, instead of skipping the day.
+func TestAutoHistoryCleanupWaitsForBackupSnapshot(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	scheduledJobLockWait = 10 * time.Second
+	f := seedHistory(t, time.Now(), 20)
+
+	// The backup manager takes the shared lock through its options, as its
+	// snapshot does.
+	lock := backupOptions("config.yaml", testDBPath(t)).DatabaseLock
+	require.True(t, lock.TryLock())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunAutoHistoryCleanup()
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("the cleanup did not wait for the snapshot")
+	default:
+	}
+	require.Equal(t, model.HistoryCleanupIdle, currentAutoHistoryJob().State)
+	lock.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cleanup did not run after the snapshot released the lock")
+	}
+	job := currentAutoHistoryJob()
+	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+	require.EqualValues(t, f.deleted, job.DeletedRows)
+	require.EqualValues(t, f.kept, historyRowCount(t))
+}
+
+// A run fired while the previous automatic cleanup still waits for the lock
+// (an operator schedule shorter than the wait) returns at once instead of
+// queueing behind it; the waiting run does the work.
+func TestAutoHistoryCleanupDoesNotQueueBehindWaitingRun(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	scheduledJobLockWait = 10 * time.Second
+	f := seedHistory(t, time.Now(), 20)
+
+	dbMaintenanceMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunAutoHistoryCleanup()
+	}()
+	require.Eventually(t, autoHistoryCleanupActive.Load, 5*time.Second, time.Millisecond)
+	started := time.Now()
+	RunAutoHistoryCleanup()
+	require.Less(t, time.Since(started), time.Second, "the second run queued behind the first")
+	require.Equal(t, model.HistoryCleanupIdle, currentAutoHistoryJob().State)
+	dbMaintenanceMu.Unlock()
+
+	<-done
+	job := currentAutoHistoryJob()
+	require.Equal(t, model.HistoryCleanupSucceeded, job.State, job.Error)
+	require.EqualValues(t, f.deleted, job.DeletedRows)
+	require.False(t, autoHistoryCleanupActive.Load())
+}
+
+// Turning the cleanup off while it waits for the lock ends the run without
+// a result: there is nothing to report.
+func TestAutoHistoryCleanupDisabledWhileWaiting(t *testing.T) {
+	newHistoryCleanupTestDB(t)
+	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
+	f := seedHistory(t, time.Now(), 20)
+
+	dbMaintenanceMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunAutoHistoryCleanup()
+	}()
+	require.Eventually(t, autoHistoryCleanupActive.Load, 5*time.Second, time.Millisecond)
+	Conf.SetAutoHistoryRetentionDays(0)
+	<-done
+	dbMaintenanceMu.Unlock()
+
+	require.Equal(t, int64(f.kept+f.deleted), historyRowCount(t))
 	requireNoHistoryJob(t)
 }
 
@@ -485,8 +586,10 @@ func TestAutoHistoryCleanupWalksIDWindows(t *testing.T) {
 }
 
 // Like the manual cleanup, the automatic one takes the maintenance lock
-// before it reads the database: while a VACUUM holds both, it gives up at
-// once instead of waiting for SQLite's busy timeout.
+// before it reads the database: while a VACUUM holds both, it waits for the
+// lock and never reads the database meanwhile (which would fail after
+// SQLite's busy timeout); when the wait ends it reports the failure without
+// having touched the database.
 func TestAutoHistoryCleanupLocksBeforeReadingTheDatabase(t *testing.T) {
 	newHistoryCleanupTestDB(t)
 	setupAutoCleanupConfig(t, "jwt_secret_key: test\nagent_secret_key: agent\nservice_history_retention_days: 7\n")
@@ -511,14 +614,16 @@ func TestAutoHistoryCleanupLocksBeforeReadingTheDatabase(t *testing.T) {
 	dbMaintenanceMu.Lock()
 	started := time.Now()
 	RunAutoHistoryCleanup()
-	require.Less(t, time.Since(started), 200*time.Millisecond, "skipped without waiting for the database")
+	require.Less(t, time.Since(started), scheduledJobLockWait+500*time.Millisecond, "waited for the database instead of the lock")
 	dbMaintenanceMu.Unlock()
 
 	_, err = conn.ExecContext(context.Background(), "ROLLBACK")
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
 	require.Equal(t, int64(f.kept+f.deleted), historyRowCount(t))
-	requireNoHistoryJob(t)
+	job := currentAutoHistoryJob()
+	require.Equal(t, model.HistoryCleanupFailed, job.State)
+	require.Contains(t, job.Error, jobStepDatabaseBusy)
 }
 
 // Turning the automatic cleanup off works even when service history is not in
