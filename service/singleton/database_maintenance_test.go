@@ -27,6 +27,7 @@ func newHistoryCleanupTestDB(t *testing.T) {
 	originalDB, originalTSDB, originalBackup := DB, TSDBShared, BackupShared
 	originalPause, originalDiskFree := historyCleanupPause, diskFreeFunc
 	originalLockWait, originalLockPoll := scheduledJobLockWait, scheduledJobLockPoll
+	originalLockSleep := scheduledJobSleep
 
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "sqlite.db")), &gorm.Config{})
 	require.NoError(t, err)
@@ -50,6 +51,7 @@ func newHistoryCleanupTestDB(t *testing.T) {
 		DB, TSDBShared, BackupShared = originalDB, originalTSDB, originalBackup
 		historyCleanupPause, diskFreeFunc = originalPause, originalDiskFree
 		scheduledJobLockWait, scheduledJobLockPoll = originalLockWait, originalLockPoll
+		scheduledJobSleep = originalLockSleep
 		resetHistoryJobs()
 		forgetHistoryCount()
 	})
